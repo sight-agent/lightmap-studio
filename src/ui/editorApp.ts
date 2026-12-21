@@ -1437,7 +1437,7 @@ export class EditorApp {
         this.currentImageBlob,
         this.getDisplaySyncSettings()
       );
-      this.showToast('Demo GIF animata caricata (acqua e rune animate!)');
+      this.showToast('Mappa demo GIF caricata (acqua animata)');
     } catch (err) {
       this.showToast(
         err instanceof Error ? err.message : 'Errore nel caricamento della demo.',

@@ -4,49 +4,52 @@ export const DEMO_WIDTH = 960;
 export const DEMO_HEIGHT = 640;
 
 /**
- * Palette (16 colors) for the procedural animated dungeon GIF map:
- *  0: Deep void/outer stone (#141821)
- *  1: Stone wall block      (#2b3242)
- *  2: Stone wall highlight  (#3d475e)
- *  3: Dungeon floor dark    (#363b47)
- *  4: Dungeon floor light   (#454c5c)
- *  5: Floor grout/grid      (#252932)
- *  6: Wood floor / table    (#6e4b30)
- *  7: Wood highlight        (#8a613f)
- *  8: Carpet deep red       (#7c2630)
- *  9: Carpet gold trim      (#c99d45)
- * 10: Water deep blue       (#194a7a)
- * 11: Water mid cyan        (#2474b5)
- * 12: Water bright shimmer  (#57c4e5)
- * 13: Rune glow dim         (#5b3a99)
- * 14: Rune glow bright      (#b57cff)
- * 15: Torch/ember warm      (#ff9d42)
+ * Palette (16 colors) for the procedural animated dungeon floorplan GIF.
+ * Carefully chosen cool stone, dark slate, natural wood, muted crimson, and blue water tones
+ * (deliberately avoiding any yellow/orange dots that could be confused with light sources).
+ *
+ *  0: Outer void               (#0e1118)
+ *  1: Masonry wall core        (#1e2430)
+ *  2: Masonry wall top bevel   (#343e52)
+ *  3: Masonry wall mortar      (#161b24)
+ *  4: Flagstone dark           (#2f3542)
+ *  5: Flagstone mid            (#3a4150)
+ *  6: Flagstone light          (#454d5f)
+ *  7: Tile grout / seam        (#232833)
+ *  8: Dark walnut wood         (#4c3525)
+ *  9: Mid oak wood             (#664832)
+ * 10: Wood highlight           (#7b593f)
+ * 11: Muted tapestry burgundy  (#5e232c)
+ * 12: Tapestry dark border     (#3e161d)
+ * 13: Water deep navy          (#14385c)
+ * 14: Water mid cerulean       (#1f5f94)
+ * 15: Water pale ripple        (#4799c8)
  */
 const PALETTE: readonly [number, number, number][] = [
-  [20, 24, 33],
-  [43, 50, 66],
-  [61, 71, 94],
-  [54, 59, 71],
-  [69, 76, 92],
-  [37, 41, 50],
-  [110, 75, 48],
-  [138, 97, 63],
-  [124, 38, 48],
-  [201, 157, 69],
-  [25, 74, 122],
-  [36, 116, 181],
-  [87, 196, 229],
-  [91, 58, 153],
-  [181, 124, 255],
-  [255, 157, 66],
+  [14, 17, 24],
+  [30, 36, 48],
+  [52, 62, 82],
+  [22, 27, 36],
+  [47, 53, 66],
+  [58, 65, 80],
+  [69, 77, 95],
+  [35, 40, 51],
+  [76, 53, 37],
+  [102, 72, 50],
+  [123, 89, 63],
+  [94, 35, 44],
+  [62, 22, 29],
+  [20, 56, 92],
+  [31, 95, 148],
+  [71, 153, 200],
 ];
 
 /**
- * Returns the demo scene aligned precisely to the generated animated dungeon GIF.
+ * Returns the demo scene aligned precisely to the generated animated dungeon floorplan GIF.
  * Includes:
  * - Outer perimeter walls + interior rooms with chained segments
- * - Two interactive doors (one closed blocking light into the arcane pool room, one closed to the vault)
- * - Two independent light sources (one with smooth gradient, one with hard crisp edge)
+ * - Two interactive doors (closed by default, click to toggle open/closed)
+ * - Two independent light sources (one smooth gradient, one hard crisp edge)
  */
 export function createDemoScene(): SceneData {
   return {
@@ -61,23 +64,23 @@ export function createDemoScene(): SceneData {
       { id: 'w-bottom', x1: 900, y1: 580, x2: 60, y2: 580, kind: 'wall', open: false },
       { id: 'w-left', x1: 60, y1: 580, x2: 60, y2: 60, kind: 'wall', open: false },
 
-      // Left Hall -> Center Corridor divider (vertical wall at x = 380 with doorway y = 260..360)
+      // Left Hall -> East Wing divider (vertical wall at x = 380 with doorway y = 260..360)
       { id: 'w-div1-a', x1: 380, y1: 60, x2: 380, y2: 260, kind: 'wall', open: false },
       { id: 'd-main', x1: 380, y1: 260, x2: 380, y2: 360, kind: 'door', open: false, label: 'Porta Sala Centrale' },
       { id: 'w-div1-b', x1: 380, y1: 360, x2: 380, y2: 580, kind: 'wall', open: false },
 
-      // Central pillar inside the left hall (casts dramatic shadow)
-      { id: 'w-pil-1', x1: 180, y1: 170, x2: 240, y2: 170, kind: 'wall', open: false },
-      { id: 'w-pil-2', x1: 240, y1: 170, x2: 240, y2: 230, kind: 'wall', open: false },
-      { id: 'w-pil-3', x1: 240, y1: 230, x2: 180, y2: 230, kind: 'wall', open: false },
-      { id: 'w-pil-4', x1: 180, y1: 230, x2: 180, y2: 170, kind: 'wall', open: false },
+      // Carved stone pillar inside the left hall (casts crisp shadow)
+      { id: 'w-pil-1', x1: 180, y1: 160, x2: 240, y2: 160, kind: 'wall', open: false },
+      { id: 'w-pil-2', x1: 240, y1: 160, x2: 240, y2: 220, kind: 'wall', open: false },
+      { id: 'w-pil-3', x1: 240, y1: 220, x2: 180, y2: 220, kind: 'wall', open: false },
+      { id: 'w-pil-4', x1: 180, y1: 220, x2: 180, y2: 160, kind: 'wall', open: false },
 
-      // Upper-right Arcane Pool Room divider (horizontal wall at y = 340 from x = 380..900 with door at x = 580..680)
+      // Upper-right Fountain Room -> Lower-right Crypt divider (y = 340, doorway x = 580..680)
       { id: 'w-div2-a', x1: 380, y1: 340, x2: 580, y2: 340, kind: 'wall', open: false },
-      { id: 'd-vault', x1: 580, y1: 340, x2: 680, y2: 340, kind: 'door', open: false, label: 'Porta Cripta Runica' },
+      { id: 'd-vault', x1: 580, y1: 340, x2: 680, y2: 340, kind: 'door', open: false, label: 'Porta Cripta' },
       { id: 'w-div2-b', x1: 680, y1: 340, x2: 900, y2: 340, kind: 'wall', open: false },
 
-      // Angled alcove wall inside lower-right crypt
+      // Angled stone partition inside lower-right crypt
       { id: 'w-alcove-1', x1: 740, y1: 420, x2: 830, y2: 490, kind: 'wall', open: false },
     ],
     lights: [
@@ -89,17 +92,17 @@ export function createDemoScene(): SceneData {
         gradient: true,
         enabled: true,
         intensity: 1,
-        label: 'Torcia Sala (Gradiente)',
+        label: 'Luce Sala (Gradiente)',
       },
       {
         id: 'light-lantern',
         x: 630,
         y: 200,
-        radius: 250,
+        radius: 260,
         gradient: false,
         enabled: true,
         intensity: 1,
-        label: 'Lanterna Piscina (Netta)',
+        label: 'Luce Fonte (Netta)',
       },
     ],
   };
@@ -107,13 +110,13 @@ export function createDemoScene(): SceneData {
 
 /**
  * Generates a real, spec-compliant multi-frame animated GIF89a binary (`Uint8Array`)
- * depicting a dungeon map with shimmering animated water and pulsing arcane runes.
+ * depicting a clean top-down architectural dungeon floorplan with gently rippling underground water.
  */
 export function generateDemoAnimatedGifBytes(): Uint8Array {
   const width = DEMO_WIDTH;
   const height = DEMO_HEIGHT;
   const frameCount = 6;
-  const frameDelayCs = 18; // 180ms per frame
+  const frameDelayCs = 20; // 200ms per frame
 
   const chunks: number[] = [];
 
@@ -137,13 +140,12 @@ export function generateDemoAnimatedGifBytes(): Uint8Array {
   pushAscii(chunks, 'NETSCAPE2.0');
   chunks.push(0x03, 0x01, 0x00, 0x00, 0x00);
 
-  // Build static base pixels once, then animate water & runes per frame
   const basePixels = renderBaseDungeonPixels(width, height);
   const framePixels = new Uint8Array(basePixels.length);
 
   for (let frame = 0; frame < frameCount; frame++) {
     framePixels.set(basePixels);
-    applyFrameAnimation(framePixels, width, height, frame, frameCount);
+    applyWaterAnimation(framePixels, width, frame, frameCount);
 
     // Graphic Control Extension
     chunks.push(0x21, 0xf9, 0x04, 0x04);
@@ -156,13 +158,12 @@ export function generateDemoAnimatedGifBytes(): Uint8Array {
     pushU16(chunks, 0);
     pushU16(chunks, width);
     pushU16(chunks, height);
-    chunks.push(0x00); // No local color table
+    chunks.push(0x00);
 
     // LZW Image Data (minCodeSize = 4 for 16-color palette)
     const minCodeSize = 4;
     chunks.push(minCodeSize);
     const lzwBytes = lzwEncode(framePixels, minCodeSize);
-    // Write in GIF sub-blocks of max 255 bytes
     for (let offset = 0; offset < lzwBytes.length; offset += 255) {
       const size = Math.min(255, lzwBytes.length - offset);
       chunks.push(size);
@@ -170,10 +171,9 @@ export function generateDemoAnimatedGifBytes(): Uint8Array {
         chunks.push(lzwBytes[offset + i]);
       }
     }
-    chunks.push(0x00); // Block terminator
+    chunks.push(0x00);
   }
 
-  // GIF Trailer
   chunks.push(0x3b);
   return new Uint8Array(chunks);
 }
@@ -183,6 +183,12 @@ export function generateDemoAnimatedGifBlob(): Blob {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return new Blob([copy], { type: 'image/gif' });
+}
+
+function hashTile(tx: number, ty: number): number {
+  let n = (tx * 374761393 + ty * 668265263) ^ 0x5bf03635;
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) % 100;
 }
 
 function renderBaseDungeonPixels(w: number, h: number): Uint8Array {
@@ -201,129 +207,182 @@ function renderBaseDungeonPixels(w: number, h: number): Uint8Array {
     }
   };
 
+  const drawStrokeRect = (x0: number, y0: number, x1: number, y1: number, thickness: number, color: number) => {
+    fillRect(x0, y0, x1, y0 + thickness, color);
+    fillRect(x0, y1 - thickness, x1, y1, color);
+    fillRect(x0, y0, x0 + thickness, y1, color);
+    fillRect(x1 - thickness, y0, x1, y1, color);
+  };
+
   // Outer void
   px.fill(0);
 
-  // Stone dungeon interior with tiled floor
+  // Textured flagstone dungeon floor (running-bond stone slabs)
+  const tileH = 40;
+  const tileW = 40;
   for (let y = 60; y < 580; y++) {
     const row = y * w;
+    const ty = Math.floor((y - 60) / tileH);
+    const localY = (y - 60) % tileH;
+    const xShift = (ty % 2) * 20;
+
     for (let x = 60; x < 900; x++) {
-      const tx = Math.floor((x - 60) / 40);
-      const ty = Math.floor((y - 60) / 40);
-      const onGrid = (x - 60) % 40 === 0 || (y - 60) % 40 === 0;
-      if (onGrid) {
-        px[row + x] = 5;
+      const shiftedX = x - 60 + xShift;
+      const tx = Math.floor(shiftedX / tileW);
+      const localX = shiftedX % tileW;
+
+      if (localX === 0 || localY === 0) {
+        px[row + x] = 7; // Grout line
+      } else if (localX === 1 || localY === 1) {
+        // Subtle top-left bevel highlight on stones
+        const rnd = hashTile(tx, ty);
+        px[row + x] = rnd > 55 ? 6 : 5;
+      } else if (localX === tileW - 1 || localY === tileH - 1) {
+        px[row + x] = 4; // Subtle bottom-right bevel shadow
       } else {
-        px[row + x] = (tx + ty) % 2 === 0 ? 3 : 4;
+        const rnd = hashTile(tx, ty);
+        // Subtle per-tile stone variation
+        if (rnd < 32) px[row + x] = 4;
+        else if (rnd < 78) px[row + x] = 5;
+        else px[row + x] = 6;
       }
     }
   }
 
-  // Red royal carpet in left hall
-  fillRect(110, 290, 350, 530, 8);
-  fillRect(118, 298, 342, 304, 9);
-  fillRect(118, 516, 342, 522, 9);
-  fillRect(118, 298, 124, 522, 9);
-  fillRect(336, 298, 342, 522, 9);
+  // ==================== LEFT HALL: CARPET & BANQUET TABLE ====================
+  // Muted burgundy tapestry rug with double dark border (no yellow!)
+  fillRect(108, 290, 344, 526, 12);
+  fillRect(114, 296, 338, 520, 11);
+  drawStrokeRect(122, 304, 330, 512, 3, 12);
 
-  // Wooden banquet table in left hall
-  fillRect(160, 370, 290, 445, 6);
-  fillRect(168, 378, 282, 437, 7);
+  // Wooden chairs around the banquet table
+  const chairXs = [174, 214, 254];
+  for (const cx of chairXs) {
+    fillRect(cx, 352, cx + 22, 366, 8);
+    fillRect(cx + 3, 355, cx + 19, 363, 9);
+    fillRect(cx, 452, cx + 22, 466, 8);
+    fillRect(cx + 3, 455, cx + 19, 463, 9);
+  }
 
-  // Stone wall thickness visuals (matching segments)
+  // Banquet table (oak planks with subtle grain lines)
+  fillRect(156, 370, 296, 448, 8);
+  fillRect(162, 376, 290, 442, 9);
+  for (let py = 388; py < 440; py += 14) {
+    fillRect(162, py, 290, py + 2, 8);
+    fillRect(162, py + 2, 290, py + 4, 10);
+  }
+
+  // Wooden bookshelf along top-left wall
+  fillRect(76, 70, 170, 96, 8);
+  fillRect(80, 74, 166, 92, 9);
+  for (let bx = 94; bx < 160; bx += 16) {
+    fillRect(bx, 74, bx + 2, 92, 8);
+  }
+
+  // ==================== UPPER-RIGHT ROOM: CRYSTAL WATER BASIN ====================
+  // Stepped stone coping around basin
+  fillRect(528, 108, 836, 280, 3);
+  fillRect(534, 114, 830, 274, 2);
+  fillRect(544, 124, 820, 264, 1);
+  fillRect(550, 130, 814, 258, 13);
+
+  // Decorative stone plinths along north edge of pool room (cool stone, not yellow!)
+  fillRect(420, 96, 464, 140, 3);
+  fillRect(424, 100, 460, 136, 2);
+  fillRect(432, 108, 452, 128, 5);
+
+  // ==================== LOWER-RIGHT ROOM: CRYPT & SARCOPHAGUS ====================
+  // Raised stone dais
+  fillRect(442, 404, 594, 524, 7);
+  fillRect(450, 412, 586, 516, 6);
+  fillRect(458, 420, 578, 508, 5);
+  // Carved stone sarcophagus
+  fillRect(474, 434, 562, 494, 3);
+  fillRect(480, 440, 556, 488, 2);
+  fillRect(490, 450, 546, 478, 4);
+  fillRect(514, 454, 522, 474, 6);
+  fillRect(502, 461, 534, 467, 6);
+
+  // Angled partition wall visual in lower-right crypt (740,420 -> 830,490)
+  for (let i = 0; i <= 120; i++) {
+    const t = i / 120;
+    const wx = Math.round(740 + (830 - 740) * t);
+    const wy = Math.round(420 + (490 - 420) * t);
+    fillRect(wx - 5, wy - 5, wx + 5, wy + 5, 1);
+    fillRect(wx - 3, wy - 3, wx + 3, wy + 3, 2);
+  }
+
+  // ==================== MASONRY WALLS & DOOR THRESHOLDS ====================
   const drawWallBar = (x0: number, y0: number, x1: number, y1: number) => {
-    fillRect(x0, y0, x1, y1, 1);
-    fillRect(x0 + 2, y0 + 2, x1 - 2, Math.min(y1, y0 + 5), 2);
+    fillRect(x0, y0, x1, y1, 3);
+    fillRect(x0 + 2, y0 + 2, x1 - 2, y1 - 2, 1);
+    fillRect(x0 + 3, y0 + 3, x1 - 3, Math.min(y1 - 3, y0 + 7), 2);
+    // Subtle masonry joints
+    if (x1 - x0 > y1 - y0) {
+      for (let bx = x0 + 28; bx < x1 - 12; bx += 32) {
+        fillRect(bx, y0 + 2, bx + 2, y1 - 2, 3);
+      }
+    } else {
+      for (let by = y0 + 28; by < y1 - 12; by += 32) {
+        fillRect(x0 + 2, by, x1 - 2, by + 2, 3);
+      }
+    }
   };
 
-  // Outer stone rim
-  drawWallBar(48, 48, 912, 64);
-  drawWallBar(48, 576, 912, 592);
-  drawWallBar(48, 48, 64, 592);
-  drawWallBar(896, 48, 912, 592);
+  // Outer perimeter stone walls
+  drawWallBar(46, 46, 914, 66);
+  drawWallBar(46, 574, 914, 594);
+  drawWallBar(46, 46, 66, 594);
+  drawWallBar(894, 46, 914, 594);
 
-  // Vertical divider at x=380 (gap at 260..360 for door)
-  drawWallBar(374, 60, 386, 260);
-  drawWallBar(374, 360, 386, 580);
-  // Door threshold wood
-  fillRect(376, 260, 384, 360, 6);
+  // Vertical divider at x=380 (doorway at y=260..360)
+  drawWallBar(373, 60, 387, 260);
+  drawWallBar(373, 360, 387, 580);
+  // Wooden door threshold
+  fillRect(375, 260, 385, 360, 8);
+  fillRect(377, 264, 383, 356, 9);
 
-  // Pillar in left room
-  fillRect(180, 170, 240, 230, 1);
-  fillRect(186, 176, 234, 224, 2);
+  // Carved square stone pillar in left hall (180..240, 160..220)
+  fillRect(178, 158, 242, 222, 3);
+  fillRect(182, 162, 238, 218, 1);
+  fillRect(188, 168, 232, 212, 2);
+  fillRect(196, 176, 224, 204, 1);
 
-  // Horizontal divider at y=340 (gap at 580..680 for door)
-  drawWallBar(380, 334, 580, 346);
-  drawWallBar(680, 334, 900, 346);
-  fillRect(580, 336, 680, 344, 6);
-
-  // Arcane water basin border (upper right room)
-  fillRect(540, 110, 820, 270, 2);
-  fillRect(552, 122, 808, 258, 10);
-
-  // Crypt altar (lower right room)
-  fillRect(460, 420, 560, 510, 1);
-  fillRect(470, 430, 550, 500, 13);
+  // Horizontal divider at y=340 (doorway at x=580..680)
+  drawWallBar(380, 333, 580, 347);
+  drawWallBar(680, 333, 900, 347);
+  // Wooden door threshold
+  fillRect(580, 335, 680, 345, 8);
+  fillRect(584, 337, 676, 343, 9);
 
   return px;
 }
 
-function applyFrameAnimation(
+function applyWaterAnimation(
   px: Uint8Array,
   w: number,
-  _h: number,
   frame: number,
   frameCount: number
 ): void {
   const phase = (frame / frameCount) * Math.PI * 2;
 
-  // 1. Shimmering animated water pool (upper-right room: x=554..806, y=124..256)
-  for (let y = 124; y < 256; y++) {
+  // Calm concentric & flowing ripples inside the crystal water basin (x=552..812, y=132..256)
+  const cx = 682;
+  const cy = 194;
+  for (let y = 132; y < 256; y++) {
     const row = y * w;
-    for (let x = 554; x < 806; x++) {
-      const wave =
-        Math.sin(x * 0.08 + phase) + Math.cos(y * 0.1 - phase) + Math.sin((x + y) * 0.05 + phase);
-      if (wave > 1.35) {
-        px[row + x] = 12; // Bright shimmer
-      } else if (wave > 0.2) {
-        px[row + x] = 11; // Mid cyan
+    for (let x = 552; x < 812; x++) {
+      const dist = Math.hypot((x - cx) * 0.7, y - cy);
+      const ripple =
+        Math.sin(dist * 0.14 - phase) +
+        0.55 * Math.sin(x * 0.06 + y * 0.04 + phase);
+
+      if (ripple > 1.05) {
+        px[row + x] = 15; // Pale blue ripple crest
+      } else if (ripple > 0.05) {
+        px[row + x] = 14; // Mid cerulean
       } else {
-        px[row + x] = 10; // Deep blue
-      }
-    }
-  }
-
-  // 2. Pulsing arcane rune circle in lower-right crypt (center 510, 465)
-  const cx = 510;
-  const cy = 465;
-  const pulse = frame % 2 === 0;
-  for (let y = 434; y < 496; y++) {
-    const row = y * w;
-    for (let x = 474; x < 546; x++) {
-      const d = Math.hypot(x - cx, y - cy);
-      if (Math.abs(d - 22) < 2.2 || (d < 9 && pulse)) {
-        px[row + x] = frame % 3 === 0 ? 14 : 13;
-      }
-    }
-  }
-
-  // 3. Flickering hearth embers in left room (around 270, 330) and top-left brazier (110, 115)
-  const braziers: [number, number][] = [
-    [110, 115],
-    [330, 115],
-    [435, 115],
-  ];
-  for (const [bx, by] of braziers) {
-    const r = 8 + (frame % 3);
-    for (let y = by - 12; y <= by + 12; y++) {
-      const row = y * w;
-      for (let x = bx - 12; x <= bx + 12; x++) {
-        const d = Math.hypot(x - bx, y - by);
-        if (d <= r * 0.55) {
-          px[row + x] = 15;
-        } else if (d <= r) {
-          px[row + x] = frame % 2 === 0 ? 9 : 15;
-        }
+        px[row + x] = 13; // Deep navy water
       }
     }
   }
@@ -340,7 +399,6 @@ function lzwEncode(indices: Uint8Array, minCodeSize: number): number[] {
   let codeSize = minCodeSize + 1;
   let nextCode = eoiCode + 1;
 
-  // Map key = (prefix << 8) | suffix -> code
   const dict = new Map<number, number>();
   const out: number[] = [];
   let bitBuffer = 0;
