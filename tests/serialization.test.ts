@@ -8,19 +8,39 @@ import {
 } from '../src/core/serialization';
 
 describe('scene serialization', () => {
-  it('round-trips a full scene with walls, doors, and independent lights', () => {
+  it('round-trips a full v2 scene with multi-image collage, walls, doors, and independent lights', () => {
     const demo = createDemoScene();
+    demo.images.push({
+      id: 'img-2',
+      name: 'wing.png',
+      x: 960,
+      y: 20,
+      width: 480,
+      height: 360,
+      naturalWidth: 960,
+      naturalHeight: 720,
+      opacity: 0.85,
+      locked: true,
+    });
+
     const json = serializeScene(demo);
     const parsed = deserializeScene(json);
 
-    expect(parsed.version).toBe(1);
-    expect(parsed.imageName).toBe('dungeon-demo.gif');
-    expect(parsed.imageWidth).toBe(960);
-    expect(parsed.imageHeight).toBe(640);
+    expect(parsed.version).toBe(2);
+    expect(parsed.images).toHaveLength(2);
+    expect(parsed.images[1]).toMatchObject({
+      id: 'img-2',
+      name: 'wing.png',
+      x: 960,
+      y: 20,
+      width: 480,
+      height: 360,
+      opacity: 0.85,
+      locked: true,
+    });
     expect(parsed.segments).toHaveLength(demo.segments.length);
     expect(parsed.lights).toHaveLength(demo.lights.length);
 
-    // Check door and light flags preserved accurately
     const door = parsed.segments.find((s) => s.id === 'd-main');
     expect(door?.kind).toBe('door');
     expect(door?.open).toBe(false);
@@ -29,6 +49,23 @@ describe('scene serialization', () => {
     const lantern = parsed.lights.find((l) => l.id === 'light-lantern');
     expect(torch?.gradient).toBe(true);
     expect(lantern?.gradient).toBe(false);
+  });
+
+  it('remains backwards-compatible with v1 JSON files that omit images[]', () => {
+    const v1Json = JSON.stringify({
+      version: 1,
+      imageName: 'legacy.png',
+      imageWidth: 800,
+      imageHeight: 600,
+      segments: [{ id: 'w1', x1: 0, y1: 0, x2: 100, y2: 0, kind: 'wall', open: false }],
+      lights: [{ id: 'l1', x: 50, y: 50, radius: 120, gradient: true, enabled: true }],
+    });
+
+    const parsed = deserializeScene(v1Json);
+    expect(parsed.version).toBe(2);
+    expect(parsed.images).toEqual([]);
+    expect(parsed.segments).toHaveLength(1);
+    expect(parsed.lights).toHaveLength(1);
   });
 
   it('rejects malformed JSON and invalid schemas with descriptive errors', () => {
@@ -40,6 +77,15 @@ describe('scene serialization', () => {
     expect(() => deserializeScene(JSON.stringify({ segments: 'nope', lights: [] }))).toThrow(
       SceneSerializationError
     );
+    expect(() =>
+      deserializeScene(
+        JSON.stringify({
+          images: [{ id: 'i1', name: 'bad', x: 0, y: 0, width: -10, height: 100 }],
+          segments: [],
+          lights: [],
+        })
+      )
+    ).toThrow(SceneSerializationError);
     expect(() =>
       deserializeScene(
         JSON.stringify({
@@ -58,9 +104,10 @@ describe('scene serialization', () => {
     ).toThrow(SceneSerializationError);
   });
 
-  it('computes clean suggested filenames', () => {
-    expect(suggestedJsonFilename('taverna.gif')).toBe('taverna.light.json');
+  it('computes clean suggested filenames including multi-image labels', () => {
+    expect(suggestedJsonFilename('tavern.gif')).toBe('tavern.light.json');
     expect(suggestedJsonFilename('dungeon.v2.png')).toBe('dungeon.v2.light.json');
-    expect(suggestedJsonFilename(null)).toBe('mappa.light.json');
+    expect(suggestedJsonFilename('base.png (+3)')).toBe('base.light.json');
+    expect(suggestedJsonFilename(null)).toBe('map.light.json');
   });
 });

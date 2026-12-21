@@ -51,12 +51,28 @@ const PALETTE: readonly [number, number, number][] = [
  * - Two interactive doors (closed by default, click to toggle open/closed)
  * - Two independent light sources (one smooth gradient, one hard crisp edge)
  */
+export const DEMO_IMAGE_ID = 'demo-map';
+
 export function createDemoScene(): SceneData {
   return {
-    version: 1,
+    version: 2,
     imageName: 'dungeon-demo.gif',
     imageWidth: DEMO_WIDTH,
     imageHeight: DEMO_HEIGHT,
+    images: [
+      {
+        id: DEMO_IMAGE_ID,
+        name: 'dungeon-demo.gif',
+        x: 0,
+        y: 0,
+        width: DEMO_WIDTH,
+        height: DEMO_HEIGHT,
+        naturalWidth: DEMO_WIDTH,
+        naturalHeight: DEMO_HEIGHT,
+        opacity: 1,
+        locked: false,
+      },
+    ],
     segments: [
       // Outer perimeter
       { id: 'w-top', x1: 60, y1: 60, x2: 900, y2: 60, kind: 'wall', open: false },
@@ -66,7 +82,7 @@ export function createDemoScene(): SceneData {
 
       // Left Hall -> East Wing divider (vertical wall at x = 380 with doorway y = 260..360)
       { id: 'w-div1-a', x1: 380, y1: 60, x2: 380, y2: 260, kind: 'wall', open: false },
-      { id: 'd-main', x1: 380, y1: 260, x2: 380, y2: 360, kind: 'door', open: false, label: 'Porta Sala Centrale' },
+      { id: 'd-main', x1: 380, y1: 260, x2: 380, y2: 360, kind: 'door', open: false, label: 'Hall Door' },
       { id: 'w-div1-b', x1: 380, y1: 360, x2: 380, y2: 580, kind: 'wall', open: false },
 
       // Carved stone pillar inside the left hall (casts crisp shadow)
@@ -77,7 +93,7 @@ export function createDemoScene(): SceneData {
 
       // Upper-right Fountain Room -> Lower-right Crypt divider (y = 340, doorway x = 580..680)
       { id: 'w-div2-a', x1: 380, y1: 340, x2: 580, y2: 340, kind: 'wall', open: false },
-      { id: 'd-vault', x1: 580, y1: 340, x2: 680, y2: 340, kind: 'door', open: false, label: 'Porta Cripta' },
+      { id: 'd-vault', x1: 580, y1: 340, x2: 680, y2: 340, kind: 'door', open: false, label: 'Crypt Door' },
       { id: 'w-div2-b', x1: 680, y1: 340, x2: 900, y2: 340, kind: 'wall', open: false },
 
       // Angled stone partition inside lower-right crypt
@@ -92,7 +108,7 @@ export function createDemoScene(): SceneData {
         gradient: true,
         enabled: true,
         intensity: 1,
-        label: 'Luce Sala (Gradiente)',
+        label: 'Hall Light',
       },
       {
         id: 'light-lantern',
@@ -102,7 +118,7 @@ export function createDemoScene(): SceneData {
         gradient: false,
         enabled: true,
         intensity: 1,
-        label: 'Luce Fonte (Netta)',
+        label: 'Pool Light',
       },
     ],
   };

@@ -1,4 +1,4 @@
-import type { LightSource, SceneData, Segment } from './types';
+import type { LightSource, MapImageItem, SceneData, Segment } from './types';
 
 export class SceneSerializationError extends Error {
   constructor(message: string) {
@@ -13,10 +13,11 @@ export function createEmptyScene(
   imageHeight = 640
 ): SceneData {
   return {
-    version: 1,
+    version: 2,
     imageName,
     imageWidth,
     imageHeight,
+    images: [],
     segments: [],
     lights: [],
   };
@@ -24,10 +25,22 @@ export function createEmptyScene(
 
 export function serializeScene(scene: SceneData): string {
   const clean: SceneData = {
-    version: 1,
+    version: 2,
     imageName: scene.imageName,
     imageWidth: Math.round(scene.imageWidth),
     imageHeight: Math.round(scene.imageHeight),
+    images: scene.images.map((img) => ({
+      id: img.id,
+      name: img.name,
+      x: roundCoord(img.x),
+      y: roundCoord(img.y),
+      width: Math.max(1, roundCoord(img.width)),
+      height: Math.max(1, roundCoord(img.height)),
+      naturalWidth: Math.max(1, Math.round(img.naturalWidth)),
+      naturalHeight: Math.max(1, Math.round(img.naturalHeight)),
+      opacity: clamp(Number.isFinite(img.opacity) ? img.opacity : 1, 0.05, 1),
+      locked: Boolean(img.locked),
+    })),
     segments: scene.segments.map((s) => ({
       id: s.id,
       x1: roundCoord(s.x1),
@@ -58,27 +71,33 @@ export function deserializeScene(rawJson: string): SceneData {
     parsed = JSON.parse(rawJson);
   } catch (err) {
     throw new SceneSerializationError(
-      `File JSON non valido: ${err instanceof Error ? err.message : 'errore di sintassi'}`
+      `Invalid JSON file: ${err instanceof Error ? err.message : 'syntax error'}`
     );
   }
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new SceneSerializationError('Il file deve contenere un oggetto JSON valido.');
+    throw new SceneSerializationError('JSON root must be an object.');
   }
 
   const obj = parsed as Record<string, unknown>;
 
-  if (obj.version !== undefined && obj.version !== 1) {
-    throw new SceneSerializationError(`Versione file non supportata: ${String(obj.version)}`);
+  if (obj.version !== undefined && obj.version !== 1 && obj.version !== 2) {
+    throw new SceneSerializationError(`Unsupported file version: ${String(obj.version)}`);
   }
 
   if (!Array.isArray(obj.segments)) {
-    throw new SceneSerializationError('Campo "segments" mancante o non valido.');
+    throw new SceneSerializationError('Missing or invalid "segments" array.');
   }
   if (!Array.isArray(obj.lights)) {
-    throw new SceneSerializationError('Campo "lights" mancante o non valido.');
+    throw new SceneSerializationError('Missing or invalid "lights" array.');
+  }
+  if (obj.images !== undefined && !Array.isArray(obj.images)) {
+    throw new SceneSerializationError('Invalid "images" array.');
   }
 
+  const images: MapImageItem[] = Array.isArray(obj.images)
+    ? obj.images.map((item, idx) => validateImage(item, idx))
+    : [];
   const segments: Segment[] = obj.segments.map((item, idx) => validateSegment(item, idx));
   const lights: LightSource[] = obj.lights.map((item, idx) => validateLight(item, idx));
 
@@ -92,18 +111,58 @@ export function deserializeScene(rawJson: string): SceneData {
       : 640;
 
   return {
-    version: 1,
+    version: 2,
     imageName: typeof obj.imageName === 'string' ? obj.imageName : null,
     imageWidth,
     imageHeight,
+    images,
     segments,
     lights,
   };
 }
 
+function validateImage(item: unknown, idx: number): MapImageItem {
+  if (!item || typeof item !== 'object') {
+    throw new SceneSerializationError(`Invalid image #${idx}.`);
+  }
+  const img = item as Record<string, unknown>;
+  const x = requireFiniteNumber(img.x, `images[${idx}].x`);
+  const y = requireFiniteNumber(img.y, `images[${idx}].y`);
+  const width = requireFiniteNumber(img.width, `images[${idx}].width`);
+  const height = requireFiniteNumber(img.height, `images[${idx}].height`);
+  if (width <= 0 || height <= 0) {
+    throw new SceneSerializationError(`Non-positive dimensions at images[${idx}].`);
+  }
+
+  const naturalWidth =
+    typeof img.naturalWidth === 'number' && Number.isFinite(img.naturalWidth) && img.naturalWidth > 0
+      ? img.naturalWidth
+      : width;
+  const naturalHeight =
+    typeof img.naturalHeight === 'number' && Number.isFinite(img.naturalHeight) && img.naturalHeight > 0
+      ? img.naturalHeight
+      : height;
+
+  return {
+    id: typeof img.id === 'string' && img.id.trim().length > 0 ? img.id : `img-${idx + 1}`,
+    name: typeof img.name === 'string' && img.name.trim().length > 0 ? img.name.trim() : `Image ${idx + 1}`,
+    x,
+    y,
+    width,
+    height,
+    naturalWidth,
+    naturalHeight,
+    opacity:
+      typeof img.opacity === 'number' && Number.isFinite(img.opacity)
+        ? clamp(img.opacity, 0.05, 1)
+        : 1,
+    locked: Boolean(img.locked),
+  };
+}
+
 function validateSegment(item: unknown, idx: number): Segment {
   if (!item || typeof item !== 'object') {
-    throw new SceneSerializationError(`Segmento #${idx} non valido.`);
+    throw new SceneSerializationError(`Invalid segment #${idx}.`);
   }
   const s = item as Record<string, unknown>;
   const x1 = requireFiniteNumber(s.x1, `segments[${idx}].x1`);
@@ -113,7 +172,7 @@ function validateSegment(item: unknown, idx: number): Segment {
 
   const kind = s.kind === 'door' ? 'door' : s.kind === 'wall' || s.kind === undefined ? 'wall' : null;
   if (!kind) {
-    throw new SceneSerializationError(`Tipo segmento non valido a segments[${idx}].kind`);
+    throw new SceneSerializationError(`Invalid segment kind at segments[${idx}].kind`);
   }
 
   return {
@@ -130,14 +189,14 @@ function validateSegment(item: unknown, idx: number): Segment {
 
 function validateLight(item: unknown, idx: number): LightSource {
   if (!item || typeof item !== 'object') {
-    throw new SceneSerializationError(`Luce #${idx} non valida.`);
+    throw new SceneSerializationError(`Invalid light #${idx}.`);
   }
   const l = item as Record<string, unknown>;
   const x = requireFiniteNumber(l.x, `lights[${idx}].x`);
   const y = requireFiniteNumber(l.y, `lights[${idx}].y`);
   const radius = requireFiniteNumber(l.radius, `lights[${idx}].radius`);
   if (radius < 0) {
-    throw new SceneSerializationError(`Raggio negativo non valido a lights[${idx}].radius`);
+    throw new SceneSerializationError(`Negative radius at lights[${idx}].radius`);
   }
 
   return {
@@ -157,7 +216,7 @@ function validateLight(item: unknown, idx: number): LightSource {
 
 function requireFiniteNumber(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new SceneSerializationError(`Valore numerico non valido per "${field}".`);
+    throw new SceneSerializationError(`Invalid number for "${field}".`);
   }
   return value;
 }
@@ -171,7 +230,7 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 export function suggestedJsonFilename(imageName: string | null): string {
-  if (!imageName) return 'mappa.light.json';
-  const base = imageName.replace(/\.[^.]+$/, '');
+  if (!imageName) return 'map.light.json';
+  const base = imageName.replace(/\s*\(\+\d+\)$/, '').replace(/\.[^.]+$/, '');
   return `${base}.light.json`;
 }

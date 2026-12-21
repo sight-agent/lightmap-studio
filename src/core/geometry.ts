@@ -1,4 +1,4 @@
-import type { Point, Segment } from './types';
+import type { MapImageItem, Point, Rect, ResizeCorner, SceneData, Segment } from './types';
 
 export const EPSILON = 1e-7;
 
@@ -14,6 +14,204 @@ export function distanceSq(a: Point, b: Point): number {
 
 export function segmentLength(seg: Pick<Segment, 'x1' | 'y1' | 'x2' | 'y2'>): number {
   return Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1);
+}
+
+export function normalizeRect(a: Point, b: Point): Rect {
+  const minX = Math.min(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  return {
+    x: minX,
+    y: minY,
+    width: Math.abs(b.x - a.x),
+    height: Math.abs(b.y - a.y),
+  };
+}
+
+export function isPointInRect(p: Point, r: Rect): boolean {
+  return p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
+}
+
+export function rectsIntersect(a: Rect, b: Rect): boolean {
+  return (
+    a.x <= b.x + b.width &&
+    a.x + a.width >= b.x &&
+    a.y <= b.y + b.height &&
+    a.y + a.height >= b.y
+  );
+}
+
+export function rectContainsRect(outer: Rect, inner: Rect): boolean {
+  return (
+    inner.x >= outer.x &&
+    inner.y >= outer.y &&
+    inner.x + inner.width <= outer.x + outer.width &&
+    inner.y + inner.height <= outer.y + outer.height
+  );
+}
+
+/**
+ * Tests whether a line segment intersects or lies inside an axis-aligned rectangle.
+ */
+export function segmentIntersectsRect(
+  seg: Pick<Segment, 'x1' | 'y1' | 'x2' | 'y2'>,
+  rect: Rect
+): boolean {
+  if (
+    isPointInRect({ x: seg.x1, y: seg.y1 }, rect) ||
+    isPointInRect({ x: seg.x2, y: seg.y2 }, rect)
+  ) {
+    return true;
+  }
+
+  const rx1 = rect.x;
+  const ry1 = rect.y;
+  const rx2 = rect.x + rect.width;
+  const ry2 = rect.y + rect.height;
+
+  // Quick AABB reject
+  if (
+    Math.max(seg.x1, seg.x2) < rx1 ||
+    Math.min(seg.x1, seg.x2) > rx2 ||
+    Math.max(seg.y1, seg.y2) < ry1 ||
+    Math.min(seg.y1, seg.y2) > ry2
+  ) {
+    return false;
+  }
+
+  // Test intersection against the 4 rectangle edges
+  return (
+    segmentSegmentIntersection(seg, { x1: rx1, y1: ry1, x2: rx2, y2: ry1 }) !== null ||
+    segmentSegmentIntersection(seg, { x1: rx2, y1: ry1, x2: rx2, y2: ry2 }) !== null ||
+    segmentSegmentIntersection(seg, { x1: rx2, y1: ry2, x2: rx1, y2: ry2 }) !== null ||
+    segmentSegmentIntersection(seg, { x1: rx1, y1: ry2, x2: rx1, y2: ry1 }) !== null
+  );
+}
+
+/**
+ * Computes the union bounding box of all collage images in a scene (or fallback stage size).
+ */
+export function computeSceneImageBounds(scene: SceneData): Rect {
+  if (scene.images.length === 0) {
+    return {
+      x: 0,
+      y: 0,
+      width: Math.max(1, scene.imageWidth || 960),
+      height: Math.max(1, scene.imageHeight || 640),
+    };
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const img of scene.images) {
+    minX = Math.min(minX, img.x);
+    minY = Math.min(minY, img.y);
+    maxX = Math.max(maxX, img.x + img.width);
+    maxY = Math.max(maxY, img.y + img.height);
+  }
+
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+  };
+}
+
+/**
+ * Computes the union bounding box covering all images, walls/doors, and light positions
+ * (used for "Fit to View").
+ */
+export function computeSceneContentBounds(scene: SceneData): Rect {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const img of scene.images) {
+    minX = Math.min(minX, img.x);
+    minY = Math.min(minY, img.y);
+    maxX = Math.max(maxX, img.x + img.width);
+    maxY = Math.max(maxY, img.y + img.height);
+  }
+  for (const seg of scene.segments) {
+    minX = Math.min(minX, seg.x1, seg.x2);
+    minY = Math.min(minY, seg.y1, seg.y2);
+    maxX = Math.max(maxX, seg.x1, seg.x2);
+    maxY = Math.max(maxY, seg.y1, seg.y2);
+  }
+  for (const l of scene.lights) {
+    minX = Math.min(minX, l.x - 40);
+    minY = Math.min(minY, l.y - 40);
+    maxX = Math.max(maxX, l.x + 40);
+    maxY = Math.max(maxY, l.y + 40);
+  }
+
+  if (!Number.isFinite(minX)) {
+    return {
+      x: 0,
+      y: 0,
+      width: Math.max(1, scene.imageWidth || 960),
+      height: Math.max(1, scene.imageHeight || 640),
+    };
+  }
+
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(40, maxX - minX),
+    height: Math.max(40, maxY - minY),
+  };
+}
+
+export function getImageCornerPositions(
+  img: Pick<MapImageItem, 'x' | 'y' | 'width' | 'height'>
+): Record<ResizeCorner, Point> {
+  return {
+    nw: { x: img.x, y: img.y },
+    ne: { x: img.x + img.width, y: img.y },
+    se: { x: img.x + img.width, y: img.y + img.height },
+    sw: { x: img.x, y: img.y + img.height },
+  };
+}
+
+/**
+ * Resizes a rectangle by dragging one of its 4 corners.
+ * Supports free resizing or aspect-ratio locking (e.g. while holding Shift).
+ */
+export function computeResizedRect(
+  orig: Rect,
+  corner: ResizeCorner,
+  cursor: Point,
+  options: { preserveAspect?: boolean; minSize?: number } = {}
+): Rect {
+  const minSize = options.minSize ?? 24;
+  const anchorX = corner === 'nw' || corner === 'sw' ? orig.x + orig.width : orig.x;
+  const anchorY = corner === 'nw' || corner === 'ne' ? orig.y + orig.height : orig.y;
+
+  const signX = corner === 'nw' || corner === 'sw' ? -1 : 1;
+  const signY = corner === 'nw' || corner === 'ne' ? -1 : 1;
+
+  let width = Math.max(minSize, (cursor.x - anchorX) * signX);
+  let height = Math.max(minSize, (cursor.y - anchorY) * signY);
+
+  if (options.preserveAspect && orig.width > 0 && orig.height > 0) {
+    const aspect = orig.width / orig.height;
+    if (width / height > aspect) {
+      height = Math.max(minSize, width / aspect);
+      width = height * aspect;
+    } else {
+      width = Math.max(minSize, height * aspect);
+      height = width / aspect;
+    }
+  }
+
+  const x = signX < 0 ? anchorX - width : anchorX;
+  const y = signY < 0 ? anchorY - height : anchorY;
+
+  return { x, y, width, height };
 }
 
 /**
@@ -51,7 +249,6 @@ export function pointToSegmentDistance(
 
 /**
  * Intersection between a ray (origin + t * dir, t >= 0) and a line segment (p1 -> p2).
- * Returns `{ x, y, t }` if they intersect strictly in front of the ray origin (t > minT), or null.
  */
 export function raySegmentIntersection(
   origin: Point,
@@ -85,8 +282,7 @@ export function raySegmentIntersection(
 }
 
 /**
- * Proper/touching intersection between two closed line segments, excluding shared endpoints
- * (optional) and collinear overlaps.
+ * Proper/touching intersection between two closed line segments.
  */
 export function segmentSegmentIntersection(
   a: Pick<Segment, 'x1' | 'y1' | 'x2' | 'y2'>,
@@ -122,10 +318,6 @@ export interface SnapResult {
   kind: 'vertex' | 'grid' | 'none';
 }
 
-/**
- * Snaps a candidate point to the closest existing segment endpoint within `snapRadius`,
- * or optionally to a regular grid.
- */
 export function snapPoint(
   candidate: Point,
   segments: readonly Segment[],
@@ -179,9 +371,6 @@ export function snapPoint(
   return { point: { x: candidate.x, y: candidate.y }, snapped: false, kind: 'none' };
 }
 
-/**
- * Ray-casting point-in-polygon test (useful for verifying visibility coverage in tests & hit-testing).
- */
 export function isPointInPolygon(p: Point, polygon: readonly Point[]): boolean {
   if (polygon.length < 3) return false;
   let inside = false;

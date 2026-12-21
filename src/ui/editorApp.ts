@@ -1,19 +1,38 @@
-import { createDemoScene, generateDemoAnimatedGifBlob } from '../core/demo';
+import { createDemoScene, DEMO_IMAGE_ID, generateDemoAnimatedGifBlob } from '../core/demo';
 import {
+  computeResizedRect,
+  computeSceneContentBounds,
   distance,
-  pointToSegmentDistance,
+  normalizeRect,
   snapPoint,
 } from '../core/geometry';
 import { SceneStore } from '../core/sceneStore';
+import {
+  computeMarqueeSelection,
+  emptySelection,
+  getSingleSelectedItem,
+  hitTestScene,
+  isItemSelected,
+  isSelectionEmpty,
+  pruneSelection,
+  selectionCount,
+  singleSelection,
+  toggleItemInSelection,
+} from '../core/selection';
 import { createEmptyScene, SceneSerializationError } from '../core/serialization';
 import type {
   DisplaySyncSettings,
   EditorTool,
   LightSource,
+  MapImageItem,
+  MultiSelection,
   Point,
+  Rect,
+  ResizeCorner,
   SceneData,
   Segment,
-  SelectionTarget,
+  SelectionItem,
+  SyncImagePayload,
   ViewportTransform,
 } from '../core/types';
 import {
@@ -24,13 +43,48 @@ import {
   saveSceneToFile,
   type FileSystemFileHandleLike,
 } from '../io/fileIO';
+import {
+  IndexedDBWorkspaceStorage,
+  WorkspaceAutosaver,
+  type WorkspaceStorage,
+} from '../io/persistence';
 import { LightingRenderer } from '../render/lightingRenderer';
 import { WindowSyncChannel } from '../sync/windowSync';
+import { ICONS } from './icons';
 
 type DragState =
-  | { type: 'pan'; startClientX: number; startClientY: number; originPanX: number; originPanY: number }
-  | { type: 'light'; lightId: string; offsetX: number; offsetY: number; startedTx: boolean }
-  | { type: 'lightRadius'; lightId: string; startedTx: boolean }
+  | {
+      type: 'pan';
+      startClientX: number;
+      startClientY: number;
+      originPanX: number;
+      originPanY: number;
+    }
+  | {
+      type: 'marquee';
+      startClientX: number;
+      startClientY: number;
+      startWorld: Point;
+      currentWorld: Point;
+      baseSelection: MultiSelection;
+      additive: boolean;
+      clickedUnselectedImageId: string | null;
+      moved: boolean;
+    }
+  | {
+      type: 'moveSelection';
+      startClientX: number;
+      startClientY: number;
+      lastWorld: Point;
+      clickedDoorId: string | null;
+      moved: boolean;
+      startedTx: boolean;
+    }
+  | {
+      type: 'lightRadius';
+      lightId: string;
+      startedTx: boolean;
+    }
   | {
       type: 'endpoint';
       segmentId: string;
@@ -38,18 +92,10 @@ type DragState =
       startedTx: boolean;
     }
   | {
-      type: 'segment';
-      segmentId: string;
-      isDoor: boolean;
-      startClientX: number;
-      startClientY: number;
-      startWorldX: number;
-      startWorldY: number;
-      origX1: number;
-      origY1: number;
-      origX2: number;
-      origY2: number;
-      moved: boolean;
+      type: 'resizeImage';
+      imageId: string;
+      corner: ResizeCorner;
+      origRect: Rect;
       startedTx: boolean;
     };
 
@@ -58,14 +104,16 @@ export class EditorApp {
   private store: SceneStore;
   private sync: WindowSyncChannel;
   private renderer: LightingRenderer;
+  private storage: WorkspaceStorage;
+  private autosaver: WorkspaceAutosaver;
 
-  private currentImageBlob: Blob | null = null;
-  private currentImageUrl: string | null = null;
+  private imageBlobs = new Map<string, Blob>();
+  private imageUrls = new Map<string, string>();
   private saveFileHandle: FileSystemFileHandleLike | null = null;
   private displayWindowRef: Window | null = null;
 
   private tool: EditorTool = 'select';
-  private selection: SelectionTarget = null;
+  private selection: MultiSelection = emptySelection();
   private chainWalls = true;
   private vertexSnap = true;
   private gridSnap = false;
@@ -73,6 +121,8 @@ export class EditorApp {
   private showLightRadii = true;
   private gmFogOpacity = 0.56;
   private syncViewportToDisplay = false;
+  private inspectorOpen = true;
+  private isHydrating = true;
 
   private viewport: ViewportTransform = { panX: 0, panY: 0, zoom: 1 };
 
@@ -81,8 +131,10 @@ export class EditorApp {
   private snapIndicator: { point: Point; kind: 'vertex' | 'grid' } | null = null;
   private hoveredSegmentId: string | null = null;
   private hoveredLightId: string | null = null;
+  private hoveredImageId: string | null = null;
   private hoveredEndpoint: { segmentId: string; end: 'start' | 'end' } | null = null;
   private hoveredRadiusHandle = false;
+  private hoveredResizeHandle: { imageId: string; corner: ResizeCorner } | null = null;
 
   private drag: DragState | null = null;
   private spacePressed = false;
@@ -91,257 +143,305 @@ export class EditorApp {
   private lastDisplayPongAt = 0;
   private pingIntervalId: number | null = null;
   private toastTimer: number | null = null;
+  private mountedInspectorKey: string | null = null;
 
   // DOM refs
   private canvasViewport!: HTMLDivElement;
-  private stageLayer!: HTMLDivElement;
-  private mapImg!: HTMLImageElement;
+  private worldStage!: HTMLDivElement;
+  private imagesLayer!: HTMLDivElement;
   private lightingCanvas!: HTMLCanvasElement;
   private overlayCanvas!: HTMLCanvasElement;
-  private fileBadgeName!: HTMLSpanElement;
+  private fileNameEl!: HTMLSpanElement;
   private dirtyDot!: HTMLSpanElement;
-  private displayStatusEl!: HTMLDivElement;
-  private displayStatusText!: HTMLSpanElement;
+  private displayStatusDot!: HTMLSpanElement;
   private btnUndo!: HTMLButtonElement;
   private btnRedo!: HTMLButtonElement;
-  private zoomValEl!: HTMLSpanElement;
-  private cursorCoordsEl!: HTMLSpanElement;
-  private statsEl!: HTMLSpanElement;
-  private toolHintEl!: HTMLDivElement;
-  private inspectorBodyEl!: HTMLDivElement;
-  private lightsListEl!: HTMLDivElement;
+  private zoomValEl!: HTMLButtonElement;
+  private inspectorDock!: HTMLElement;
+  private selectionCard!: HTMLDivElement;
+  private imagesListEl!: HTMLDivElement;
   private doorsListEl!: HTMLDivElement;
+  private lightsListEl!: HTMLDivElement;
+  private imagesCountEl!: HTMLSpanElement;
+  private doorsCountEl!: HTMLSpanElement;
+  private lightsCountEl!: HTMLSpanElement;
   private toastEl!: HTMLDivElement;
+  private fileMenu!: HTMLDivElement;
+  private displayMenu!: HTMLDivElement;
+  private shortcutsPopover!: HTMLDivElement;
+  private syncCheckDot!: HTMLSpanElement;
   private inputImageFile!: HTMLInputElement;
   private inputJsonFile!: HTMLInputElement;
 
-  constructor(root: HTMLElement) {
+  constructor(root: HTMLElement, storage?: WorkspaceStorage) {
     this.root = root;
     this.store = new SceneStore(createEmptyScene());
     this.sync = new WindowSyncChannel();
     this.renderer = new LightingRenderer();
+    this.storage = storage ?? new IndexedDBWorkspaceStorage();
+    this.autosaver = new WorkspaceAutosaver(this.storage, 250);
   }
 
   mount(): void {
-    document.title = 'LightMap Studio — Finestra A (Editor)';
-
+    document.title = 'LightMap';
     this.root.innerHTML = this.buildTemplate();
     this.cacheDom();
     this.bindDomEvents();
     this.bindStore();
     this.bindSync();
 
-    // Load animated GIF demo map immediately so the app is ready to use & test right away
-    void this.loadDemoProject();
+    void this.hydrateOrLoadDemo();
   }
 
   private buildTemplate(): string {
     return `
       <div class="editor-shell" data-testid="editor-root">
-        <header class="topbar">
-          <div class="topbar-group">
-            <div class="brand">
-              <span class="brand-icon" aria-hidden="true">☀</span>
-              <span>LightMap Studio</span>
-            </div>
-            <div class="file-badge" title="Immagine corrente">
-              <span class="dirty-dot" id="dirty-dot"></span>
-              <span id="file-badge-name">Nessuna mappa</span>
-            </div>
-            <div class="divider-v"></div>
-            <button type="button" class="btn" id="btn-open-image" title="Apri immagine PNG, JPG, WebP o GIF animata">
-              🖼 Apri Immagine/GIF
-            </button>
-            <button type="button" class="btn" id="btn-open-json" title="Carica file associato .light.json">
-              📂 Apri JSON
-            </button>
-            <button type="button" class="btn btn-primary" id="btn-save" title="Salva file associato (Ctrl+S)">
-              💾 Salva
-            </button>
-            <button type="button" class="btn" id="btn-save-as" title="Salva con nome">
-              Salva come…
-            </button>
-            <button type="button" class="btn" id="btn-load-demo" title="Carica mappa dungeon GIF animata di esempio">
-              ✨ Demo GIF
-            </button>
-            <div class="divider-v"></div>
-            <button type="button" class="btn" id="btn-undo" title="Annulla (Ctrl+Z)" disabled>↶</button>
-            <button type="button" class="btn" id="btn-redo" title="Ripeti (Ctrl+Y)" disabled>↷</button>
-          </div>
-
-          <div class="topbar-group">
-            <div class="display-status" id="display-status">
-              <span class="status-dot"></span>
-              <span id="display-status-text">Schermo B chiuso</span>
-            </div>
-            <button type="button" class="btn" id="btn-fit-display" title="Adatta l'inquadratura sullo Schermo B">
-              Adatta B
-            </button>
-            <button type="button" class="btn btn-green" id="btn-open-display" title="Apri la Finestra B indipendente per il secondo schermo">
-              🖥 Apri Schermo B
-            </button>
-          </div>
-
-          <input type="file" id="input-image-file" accept="image/*,.gif,.png,.jpg,.jpeg,.webp" hidden />
-          <input type="file" id="input-json-file" accept=".json,application/json" hidden />
-        </header>
-
-        <aside class="left-panel">
-          <div class="panel-section">
-            <div class="section-title">Strumenti (Finestra A)</div>
-            <div class="tool-grid">
-              <button type="button" class="tool-btn active" data-tool="select">
-                <span>↖ Seleziona / Porte</span>
-                <span class="kbd">1</span>
-              </button>
-              <button type="button" class="tool-btn" data-tool="wall">
-                <span>╱ Disegna Muro</span>
-                <span class="kbd">2</span>
-              </button>
-              <button type="button" class="tool-btn tool-door" data-tool="door">
-                <span>🚪 Inserisci Porta</span>
-                <span class="kbd">3</span>
-              </button>
-              <button type="button" class="tool-btn tool-light" data-tool="light">
-                <span>💡 Piazza Luce</span>
-                <span class="kbd">4</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="panel-section">
-            <div class="section-title">Opzioni Disegno</div>
-            <label class="toggle-row">
-              <span>Concatena muri</span>
-              <input type="checkbox" id="chk-chain" checked />
-            </label>
-            <label class="toggle-row">
-              <span>Snap vertici (calamita)</span>
-              <input type="checkbox" id="chk-vertex-snap" checked />
-            </label>
-            <label class="toggle-row">
-              <span>Snap griglia (20px)</span>
-              <input type="checkbox" id="chk-grid-snap" />
-            </label>
-            <label class="toggle-row">
-              <span>Mostra raggi luci</span>
-              <input type="checkbox" id="chk-show-radii" checked />
-            </label>
-            <label class="toggle-row">
-              <span>Sincronizza vista su B</span>
-              <input type="checkbox" id="chk-sync-viewport" />
-            </label>
-          </div>
-
-          <div class="panel-section">
-            <div class="section-title">Anteprima Finestra A</div>
-            <div class="range-group">
-              <div class="range-header">
-                <span>Oscurità editor</span>
-                <span id="fog-opacity-val">56%</span>
-              </div>
-              <input type="range" id="range-fog-opacity" min="0" max="100" value="56" />
-            </div>
-          </div>
-
-          <div class="panel-section">
-            <div class="section-title">Suggerimento</div>
-            <div class="hint-box" id="tool-hint"></div>
-          </div>
-
-          <div class="panel-section" style="margin-top: auto;">
-            <button type="button" class="btn btn-danger btn-block" id="btn-clear-scene">
-              🗑 Pulisci muri e luci
-            </button>
-          </div>
-        </aside>
-
         <main class="canvas-viewport" id="canvas-viewport">
-          <div class="stage-layer" id="editor-stage-layer">
-            <img id="editor-map-img" class="map-image" alt="Mappa" draggable="false" />
-            <canvas id="editor-lighting-canvas" class="lighting-canvas"></canvas>
-            <canvas id="editor-overlay-canvas" class="overlay-canvas"></canvas>
+          <div class="world-stage" id="editor-world-stage">
+            <div class="images-layer" id="editor-images-layer"></div>
           </div>
-
+          <canvas id="editor-lighting-canvas" class="lighting-canvas"></canvas>
+          <canvas id="editor-overlay-canvas" class="overlay-canvas"></canvas>
           <div class="toast" id="editor-toast" role="status" aria-live="polite"></div>
-
-          <div class="floating-zoom-bar">
-            <button type="button" class="btn btn-sm" id="btn-zoom-out" title="Riduci zoom">−</button>
-            <span class="zoom-val" id="zoom-val">100%</span>
-            <button type="button" class="btn btn-sm" id="btn-zoom-in" title="Aumenta zoom">+</button>
-            <button type="button" class="btn btn-sm" id="btn-zoom-fit" title="Adatta (0)">Adatta</button>
-          </div>
         </main>
 
-        <aside class="right-panel">
-          <div class="panel-section">
-            <div class="section-title">Proprietà Selezione</div>
-            <div class="inspector-card" id="inspector-body"></div>
+        <!-- TOP-LEFT: File menu + filename + undo/redo -->
+        <div class="hud-pill hud-top-left">
+          <div class="menu-anchor">
+            <button type="button" class="icon-btn" id="btn-file-menu" aria-haspopup="menu">
+              ${ICONS.sun}
+              <span>File</span>
+              ${ICONS.chevronDown}
+            </button>
+            <div class="dropdown-menu" id="file-menu" role="menu">
+              <button type="button" class="menu-item" id="btn-open-image">
+                <span class="menu-item-left">${ICONS.fileImage}<span>Add Image / GIF</span></span>
+              </button>
+              <button type="button" class="menu-item" id="btn-open-json">
+                <span class="menu-item-left">${ICONS.fileJson}<span>Open JSON</span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" id="btn-save">
+                <span class="menu-item-left">${ICONS.save}<span>Save</span></span>
+                <span class="shortcut-hint">Ctrl+S</span>
+              </button>
+              <button type="button" class="menu-item" id="btn-save-as">
+                <span class="menu-item-left">${ICONS.save}<span>Save As…</span></span>
+              </button>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" id="btn-load-demo">
+                <span class="menu-item-left">${ICONS.sparkles}<span>Load Demo GIF</span></span>
+              </button>
+              <button type="button" class="menu-item danger" id="btn-clear-scene">
+                <span class="menu-item-left">${ICONS.trash}<span>Clear Walls & Lights</span></span>
+              </button>
+              <button type="button" class="menu-item danger" id="btn-reset-cache">
+                <span class="menu-item-left">${ICONS.trash}<span>Clear Cache & Reset</span></span>
+              </button>
+            </div>
           </div>
 
-          <div class="panel-section">
-            <div class="section-title">
-              <span>Porte interattive</span>
-              <span id="doors-count">0</span>
+          <span class="file-name-chip">
+            <span class="dirty-dot" id="dirty-dot"></span>
+            <span id="file-badge-name">Untitled</span>
+          </span>
+
+          <div class="hud-sep"></div>
+
+          <button type="button" class="icon-btn" id="btn-undo" title="Undo (Ctrl+Z)" disabled>${ICONS.undo}</button>
+          <button type="button" class="icon-btn" id="btn-redo" title="Redo (Ctrl+Y)" disabled>${ICONS.redo}</button>
+        </div>
+
+        <!-- TOP-CENTER: Floating tool bar + iconic toggles -->
+        <div class="hud-pill hud-top-center" role="toolbar" aria-label="Tools">
+          <button type="button" class="icon-btn active" data-tool="select" title="Select / Box Select (V)">
+            ${ICONS.select}<span>Select</span>
+          </button>
+          <button type="button" class="icon-btn" data-tool="wall" title="Wall (W)">
+            ${ICONS.wall}<span>Wall</span>
+          </button>
+          <button type="button" class="icon-btn" data-tool="door" title="Door (D)">
+            ${ICONS.door}<span>Door</span>
+          </button>
+          <button type="button" class="icon-btn" data-tool="light" title="Light (L)">
+            ${ICONS.light}<span>Light</span>
+          </button>
+
+          <div class="hud-sep"></div>
+
+          <button type="button" class="icon-btn toggle-on" id="btn-toggle-chain" title="Chain walls" aria-pressed="true">
+            ${ICONS.chain}
+          </button>
+          <button type="button" class="icon-btn toggle-on" id="btn-toggle-snap" title="Snap vertices" aria-pressed="true">
+            ${ICONS.magnet}
+          </button>
+          <button type="button" class="icon-btn" id="btn-toggle-grid" title="Snap grid (20px)" aria-pressed="false">
+            ${ICONS.grid}
+          </button>
+          <button type="button" class="icon-btn toggle-on" id="btn-toggle-radii" title="Show light radii" aria-pressed="true">
+            ${ICONS.radii}
+          </button>
+        </div>
+
+        <!-- TOP-RIGHT: Display window + inspector panel toggle -->
+        <div class="hud-pill hud-top-right">
+          <button type="button" class="icon-btn" id="btn-open-display" title="Open Display Window (Screen B)">
+            <span class="status-dot" id="display-status-dot"></span>
+            ${ICONS.monitor}
+            <span>Display</span>
+          </button>
+
+          <div class="menu-anchor">
+            <button type="button" class="icon-btn compact" id="btn-display-menu" title="Display options" aria-haspopup="menu">
+              ${ICONS.chevronDown}
+            </button>
+            <div class="dropdown-menu align-right" id="display-menu" role="menu">
+              <button type="button" class="menu-item" id="btn-fit-display">
+                <span>Fit Display</span>
+              </button>
+              <button type="button" class="menu-item" id="btn-sync-viewport">
+                <span>Sync Viewport</span>
+                <span class="check-mark" id="sync-check-dot"></span>
+              </button>
             </div>
-            <div class="item-list" id="doors-list"></div>
           </div>
 
-          <div class="panel-section">
-            <div class="section-title">
-              <span>Fonti di Luce</span>
-              <span id="lights-count">0</span>
+          <div class="hud-sep"></div>
+
+          <button type="button" class="icon-btn toggle-on" id="btn-toggle-inspector" title="Toggle Inspector" aria-pressed="true">
+            ${ICONS.panelRight}
+          </button>
+        </div>
+
+        <!-- RIGHT FLOATING INSPECTOR & SCENE DOCK -->
+        <aside class="inspector-dock" id="inspector-dock">
+          <div class="dock-card" id="selection-card" style="display: none;"></div>
+
+          <div class="dock-card scrollable">
+            <div class="dock-header">
+              <span class="dock-title">Images</span>
+              <div class="dock-actions">
+                <span class="dock-count" id="images-count">0</span>
+                <button type="button" class="icon-btn compact" id="btn-add-image-inline" title="Add Image / GIF">${ICONS.plus}</button>
+              </div>
             </div>
-            <div class="item-list" id="lights-list"></div>
+            <div class="compact-list" id="images-list"></div>
+
+            <div class="menu-sep"></div>
+
+            <div class="dock-header">
+              <span class="dock-title">Doors</span>
+              <span class="dock-count" id="doors-count">0</span>
+            </div>
+            <div class="compact-list" id="doors-list"></div>
+
+            <div class="menu-sep"></div>
+
+            <div class="dock-header">
+              <span class="dock-title">Lights</span>
+              <span class="dock-count" id="lights-count">0</span>
+            </div>
+            <div class="compact-list" id="lights-list"></div>
           </div>
         </aside>
 
-        <footer class="statusbar">
-          <div class="statusbar-group">
-            <span id="status-coords">X: — , Y: —</span>
-            <span id="status-stats">Muri: 0 · Porte: 0 · Luci: 0</span>
+        <!-- BOTTOM-LEFT: Zoom + Editor Fog opacity -->
+        <div class="hud-pill hud-bottom-left">
+          <button type="button" class="icon-btn compact" id="btn-zoom-out" title="Zoom out (-)">${ICONS.minus}</button>
+          <button type="button" class="icon-btn compact zoom-btn-text" id="btn-zoom-fit" title="Fit (0)">100%</button>
+          <button type="button" class="icon-btn compact" id="btn-zoom-in" title="Zoom in (+)">${ICONS.plus}</button>
+          <div class="hud-sep"></div>
+          <div class="fog-control" title="Editor Fog">
+            ${ICONS.eye}
+            <input type="range" class="slim-slider" id="range-fog-opacity" min="0" max="100" value="56" aria-label="Editor Fog" />
           </div>
-          <div class="statusbar-group">
-            <span>Trascina immagine/GIF o JSON per aprire · Spazio+Trascina o Rotella per navigare</span>
+        </div>
+
+        <!-- BOTTOM-RIGHT: On-demand shortcuts popover -->
+        <div class="hud-pill hud-bottom-right">
+          <div class="menu-anchor">
+            <button type="button" class="icon-btn compact" id="btn-shortcuts" title="Shortcuts">
+              ${ICONS.help}
+            </button>
+            <div class="shortcuts-popover" id="shortcuts-popover">
+              <div class="shortcut-row"><span>Select / Box</span><span class="kbd">V</span></div>
+              <div class="shortcut-row"><span>Wall</span><span class="kbd">W</span></div>
+              <div class="shortcut-row"><span>Door</span><span class="kbd">D</span></div>
+              <div class="shortcut-row"><span>Light</span><span class="kbd">L</span></div>
+              <div class="shortcut-row"><span>Multi-select</span><span class="kbd">Shift</span></div>
+              <div class="shortcut-row"><span>Select All</span><span class="kbd">Ctrl+A</span></div>
+              <div class="shortcut-row"><span>End Chain</span><span class="kbd">Esc</span></div>
+              <div class="shortcut-row"><span>Pan</span><span class="kbd">Space</span></div>
+              <div class="shortcut-row"><span>Fit View</span><span class="kbd">0</span></div>
+              <div class="shortcut-row"><span>Delete</span><span class="kbd">Del</span></div>
+              <div class="shortcut-row"><span>Undo / Redo</span><span class="kbd">Ctrl+Z/Y</span></div>
+              <div class="shortcut-row"><span>Save</span><span class="kbd">Ctrl+S</span></div>
+            </div>
           </div>
-        </footer>
+        </div>
+
+        <input type="file" id="input-image-file" accept="image/*,.gif,.png,.jpg,.jpeg,.webp" multiple hidden />
+        <input type="file" id="input-json-file" accept=".json,application/json" hidden />
       </div>
     `;
   }
 
   private cacheDom(): void {
     this.canvasViewport = this.root.querySelector('#canvas-viewport') as HTMLDivElement;
-    this.stageLayer = this.root.querySelector('#editor-stage-layer') as HTMLDivElement;
-    this.mapImg = this.root.querySelector('#editor-map-img') as HTMLImageElement;
+    this.worldStage = this.root.querySelector('#editor-world-stage') as HTMLDivElement;
+    this.imagesLayer = this.root.querySelector('#editor-images-layer') as HTMLDivElement;
     this.lightingCanvas = this.root.querySelector('#editor-lighting-canvas') as HTMLCanvasElement;
     this.overlayCanvas = this.root.querySelector('#editor-overlay-canvas') as HTMLCanvasElement;
-    this.fileBadgeName = this.root.querySelector('#file-badge-name') as HTMLSpanElement;
+    this.fileNameEl = this.root.querySelector('#file-badge-name') as HTMLSpanElement;
     this.dirtyDot = this.root.querySelector('#dirty-dot') as HTMLSpanElement;
-    this.displayStatusEl = this.root.querySelector('#display-status') as HTMLDivElement;
-    this.displayStatusText = this.root.querySelector('#display-status-text') as HTMLSpanElement;
+    this.displayStatusDot = this.root.querySelector('#display-status-dot') as HTMLSpanElement;
     this.btnUndo = this.root.querySelector('#btn-undo') as HTMLButtonElement;
     this.btnRedo = this.root.querySelector('#btn-redo') as HTMLButtonElement;
-    this.zoomValEl = this.root.querySelector('#zoom-val') as HTMLSpanElement;
-    this.cursorCoordsEl = this.root.querySelector('#status-coords') as HTMLSpanElement;
-    this.statsEl = this.root.querySelector('#status-stats') as HTMLSpanElement;
-    this.toolHintEl = this.root.querySelector('#tool-hint') as HTMLDivElement;
-    this.inspectorBodyEl = this.root.querySelector('#inspector-body') as HTMLDivElement;
-    this.lightsListEl = this.root.querySelector('#lights-list') as HTMLDivElement;
+    this.zoomValEl = this.root.querySelector('#btn-zoom-fit') as HTMLButtonElement;
+    this.inspectorDock = this.root.querySelector('#inspector-dock') as HTMLElement;
+    this.selectionCard = this.root.querySelector('#selection-card') as HTMLDivElement;
+    this.imagesListEl = this.root.querySelector('#images-list') as HTMLDivElement;
     this.doorsListEl = this.root.querySelector('#doors-list') as HTMLDivElement;
+    this.lightsListEl = this.root.querySelector('#lights-list') as HTMLDivElement;
+    this.imagesCountEl = this.root.querySelector('#images-count') as HTMLSpanElement;
+    this.doorsCountEl = this.root.querySelector('#doors-count') as HTMLSpanElement;
+    this.lightsCountEl = this.root.querySelector('#lights-count') as HTMLSpanElement;
     this.toastEl = this.root.querySelector('#editor-toast') as HTMLDivElement;
+    this.fileMenu = this.root.querySelector('#file-menu') as HTMLDivElement;
+    this.displayMenu = this.root.querySelector('#display-menu') as HTMLDivElement;
+    this.shortcutsPopover = this.root.querySelector('#shortcuts-popover') as HTMLDivElement;
+    this.syncCheckDot = this.root.querySelector('#sync-check-dot') as HTMLSpanElement;
     this.inputImageFile = this.root.querySelector('#input-image-file') as HTMLInputElement;
     this.inputJsonFile = this.root.querySelector('#input-json-file') as HTMLInputElement;
   }
 
+  private getImagePayloads(): SyncImagePayload[] {
+    const payloads: SyncImagePayload[] = [];
+    for (const img of this.store.getScene().images) {
+      const blob = this.imageBlobs.get(img.id);
+      if (blob) payloads.push({ id: img.id, blob });
+    }
+    return payloads;
+  }
+
+  private scheduleCacheSave(): void {
+    if (this.isHydrating) return;
+    this.autosaver.schedule(() => ({
+      scene: this.store.getScene(),
+      imageBlobs: this.getImagePayloads(),
+      updatedAt: Date.now(),
+    }));
+  }
+
   private bindStore(): void {
     this.store.subscribe((scene, { dirty }) => {
-      this.syncStageDimensions(scene);
+      this.selection = pruneSelection(this.selection, scene);
+      this.syncImageDom(scene);
       this.renderCanvas();
       this.renderSidebar(scene);
       this.updateTopbarState(scene, dirty);
-
-      // Push real-time update to Window B
       this.sync.sendSceneUpdate(scene);
+      this.scheduleCacheSave();
     });
   }
 
@@ -351,7 +451,7 @@ export class EditorApp {
         this.markDisplayConnected();
         this.sync.sendFullState(
           this.store.getScene(),
-          this.currentImageBlob,
+          this.getImagePayloads(),
           this.getDisplaySyncSettings()
         );
       } else if (msg.type === 'DISPLAY_PONG') {
@@ -359,12 +459,11 @@ export class EditorApp {
       }
     });
 
-    // Periodically ping Window B so the status indicator stays accurate
     this.pingIntervalId = window.setInterval(() => {
       this.sync.send({ type: 'EDITOR_PING' });
       if (this.displayConnected && Date.now() - this.lastDisplayPongAt > 5500) {
         this.displayConnected = false;
-        this.updateDisplayStatusBadge();
+        this.updateDisplayStatus();
       }
     }, 2200);
   }
@@ -372,14 +471,11 @@ export class EditorApp {
   private markDisplayConnected(): void {
     this.displayConnected = true;
     this.lastDisplayPongAt = Date.now();
-    this.updateDisplayStatusBadge();
+    this.updateDisplayStatus();
   }
 
-  private updateDisplayStatusBadge(): void {
-    this.displayStatusEl.classList.toggle('connected', this.displayConnected);
-    this.displayStatusText.textContent = this.displayConnected
-      ? 'Schermo B connesso'
-      : 'Schermo B chiuso';
+  private updateDisplayStatus(): void {
+    this.displayStatusDot.classList.toggle('connected', this.displayConnected);
   }
 
   private getDisplaySyncSettings(): DisplaySyncSettings {
@@ -389,19 +485,44 @@ export class EditorApp {
     };
   }
 
+  private closeAllPopovers(): void {
+    this.fileMenu.classList.remove('open');
+    this.displayMenu.classList.remove('open');
+    this.shortcutsPopover.classList.remove('open');
+  }
+
   private bindDomEvents(): void {
-    // Topbar file actions
-    this.root.querySelector('#btn-open-image')?.addEventListener('click', () => {
+    window.addEventListener('pointerdown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest('.menu-anchor')) {
+        this.closeAllPopovers();
+      }
+    });
+
+    // File menu
+    this.root.querySelector('#btn-file-menu')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !this.fileMenu.classList.contains('open');
+      this.closeAllPopovers();
+      if (willOpen) this.fileMenu.classList.add('open');
+    });
+
+    const openImagePicker = () => {
+      this.closeAllPopovers();
       this.inputImageFile.value = '';
       this.inputImageFile.click();
-    });
+    };
+    this.root.querySelector('#btn-open-image')?.addEventListener('click', openImagePicker);
+    this.root.querySelector('#btn-add-image-inline')?.addEventListener('click', openImagePicker);
+
     this.root.querySelector('#btn-open-json')?.addEventListener('click', () => {
+      this.closeAllPopovers();
       this.inputJsonFile.value = '';
       this.inputJsonFile.click();
     });
     this.inputImageFile.addEventListener('change', () => {
-      const file = this.inputImageFile.files?.[0];
-      if (file) void this.handleLoadImageFile(file);
+      const files = Array.from(this.inputImageFile.files ?? []);
+      if (files.length > 0) void this.handleAddImageFiles(files);
     });
     this.inputJsonFile.addEventListener('change', () => {
       const file = this.inputJsonFile.files?.[0];
@@ -409,85 +530,132 @@ export class EditorApp {
     });
 
     this.root.querySelector('#btn-save')?.addEventListener('click', () => {
+      this.closeAllPopovers();
       void this.handleSave(false);
     });
     this.root.querySelector('#btn-save-as')?.addEventListener('click', () => {
+      this.closeAllPopovers();
       void this.handleSave(true);
     });
     this.root.querySelector('#btn-load-demo')?.addEventListener('click', () => {
-      void this.loadDemoProject();
-    });
-    this.btnUndo.addEventListener('click', () => {
-      if (this.store.undo()) this.showToast('Operazione annullata');
-    });
-    this.btnRedo.addEventListener('click', () => {
-      if (this.store.redo()) this.showToast('Operazione ripristinata');
-    });
-    this.root.querySelector('#btn-open-display')?.addEventListener('click', () => {
-      this.openDisplayWindow();
-    });
-    this.root.querySelector('#btn-fit-display')?.addEventListener('click', () => {
-      this.sync.sendFitDisplay();
-      this.showToast('Inquadratura adattata su Schermo B');
+      this.closeAllPopovers();
+      void this.loadDemoProject(true);
     });
     this.root.querySelector('#btn-clear-scene')?.addEventListener('click', () => {
+      this.closeAllPopovers();
       const scene = this.store.getScene();
       if (scene.segments.length === 0 && scene.lights.length === 0) return;
-      this.selection = null;
+      this.selection = emptySelection();
       this.chainStart = null;
-      this.store.clearAll();
-      this.showToast('Muri, porte e luci rimossi (Ctrl+Z per annullare)');
+      this.store.clearAll({ includeImages: false });
+      this.showToast('Cleared walls & lights');
+    });
+    this.root.querySelector('#btn-reset-cache')?.addEventListener('click', () => {
+      this.closeAllPopovers();
+      void this.handleResetCache();
+    });
+
+    // Undo / Redo
+    this.btnUndo.addEventListener('click', () => {
+      if (this.store.undo()) {
+        this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+        this.showToast('Undo');
+      }
+    });
+    this.btnRedo.addEventListener('click', () => {
+      if (this.store.redo()) {
+        this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+        this.showToast('Redo');
+      }
     });
 
     // Tools
-    const toolButtons = this.root.querySelectorAll<HTMLButtonElement>('[data-tool]');
-    toolButtons.forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextTool = btn.dataset.tool as EditorTool;
-        this.setTool(nextTool);
+        this.setTool(btn.dataset.tool as EditorTool);
       });
     });
 
-    // Options
-    const chkChain = this.root.querySelector('#chk-chain') as HTMLInputElement;
-    chkChain.addEventListener('change', () => {
-      this.chainWalls = chkChain.checked;
+    // Iconic option toggles
+    const btnChain = this.root.querySelector('#btn-toggle-chain') as HTMLButtonElement;
+    btnChain.addEventListener('click', () => {
+      this.chainWalls = !this.chainWalls;
+      btnChain.classList.toggle('toggle-on', this.chainWalls);
+      btnChain.setAttribute('aria-pressed', String(this.chainWalls));
       if (!this.chainWalls) this.chainStart = null;
       this.renderOverlayOnly();
     });
 
-    const chkVertexSnap = this.root.querySelector('#chk-vertex-snap') as HTMLInputElement;
-    chkVertexSnap.addEventListener('change', () => {
-      this.vertexSnap = chkVertexSnap.checked;
+    const btnSnap = this.root.querySelector('#btn-toggle-snap') as HTMLButtonElement;
+    btnSnap.addEventListener('click', () => {
+      this.vertexSnap = !this.vertexSnap;
+      btnSnap.classList.toggle('toggle-on', this.vertexSnap);
+      btnSnap.setAttribute('aria-pressed', String(this.vertexSnap));
     });
 
-    const chkGridSnap = this.root.querySelector('#chk-grid-snap') as HTMLInputElement;
-    chkGridSnap.addEventListener('change', () => {
-      this.gridSnap = chkGridSnap.checked;
+    const btnGrid = this.root.querySelector('#btn-toggle-grid') as HTMLButtonElement;
+    btnGrid.addEventListener('click', () => {
+      this.gridSnap = !this.gridSnap;
+      btnGrid.classList.toggle('toggle-on', this.gridSnap);
+      btnGrid.setAttribute('aria-pressed', String(this.gridSnap));
     });
 
-    const chkShowRadii = this.root.querySelector('#chk-show-radii') as HTMLInputElement;
-    chkShowRadii.addEventListener('change', () => {
-      this.showLightRadii = chkShowRadii.checked;
+    const btnRadii = this.root.querySelector('#btn-toggle-radii') as HTMLButtonElement;
+    btnRadii.addEventListener('click', () => {
+      this.showLightRadii = !this.showLightRadii;
+      btnRadii.classList.toggle('toggle-on', this.showLightRadii);
+      btnRadii.setAttribute('aria-pressed', String(this.showLightRadii));
       this.renderOverlayOnly();
     });
 
-    const chkSyncViewport = this.root.querySelector('#chk-sync-viewport') as HTMLInputElement;
-    chkSyncViewport.addEventListener('change', () => {
-      this.syncViewportToDisplay = chkSyncViewport.checked;
+    // Display window & menu
+    this.root.querySelector('#btn-open-display')?.addEventListener('click', () => {
+      this.openDisplayWindow();
+    });
+
+    this.root.querySelector('#btn-display-menu')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !this.displayMenu.classList.contains('open');
+      this.closeAllPopovers();
+      if (willOpen) this.displayMenu.classList.add('open');
+    });
+
+    this.root.querySelector('#btn-fit-display')?.addEventListener('click', () => {
+      this.closeAllPopovers();
+      this.sync.sendFitDisplay();
+      this.showToast('Display fitted');
+    });
+
+    this.root.querySelector('#btn-sync-viewport')?.addEventListener('click', () => {
+      this.syncViewportToDisplay = !this.syncViewportToDisplay;
+      this.syncCheckDot.classList.toggle('on', this.syncViewportToDisplay);
       this.sync.sendViewportUpdate(this.getDisplaySyncSettings());
     });
 
+    // Inspector dock toggle
+    const btnInspector = this.root.querySelector('#btn-toggle-inspector') as HTMLButtonElement;
+    btnInspector.addEventListener('click', () => {
+      this.inspectorOpen = !this.inspectorOpen;
+      this.inspectorDock.classList.toggle('collapsed', !this.inspectorOpen);
+      btnInspector.classList.toggle('toggle-on', this.inspectorOpen);
+      btnInspector.setAttribute('aria-pressed', String(this.inspectorOpen));
+    });
+
+    // Shortcuts popover
+    this.root.querySelector('#btn-shortcuts')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !this.shortcutsPopover.classList.contains('open');
+      this.closeAllPopovers();
+      if (willOpen) this.shortcutsPopover.classList.add('open');
+    });
+
+    // Fog slider & zoom
     const rangeFog = this.root.querySelector('#range-fog-opacity') as HTMLInputElement;
-    const fogVal = this.root.querySelector('#fog-opacity-val') as HTMLSpanElement;
     rangeFog.addEventListener('input', () => {
-      const pct = Number(rangeFog.value);
-      this.gmFogOpacity = pct / 100;
-      fogVal.textContent = `${pct}%`;
+      this.gmFogOpacity = Number(rangeFog.value) / 100;
       this.renderLightingOnly();
     });
 
-    // Zoom controls
     this.root.querySelector('#btn-zoom-in')?.addEventListener('click', () => this.zoomBy(1.2));
     this.root.querySelector('#btn-zoom-out')?.addEventListener('click', () => this.zoomBy(1 / 1.2));
     this.root.querySelector('#btn-zoom-fit')?.addEventListener('click', () => this.fitToViewport());
@@ -498,6 +666,7 @@ export class EditorApp {
     this.canvasViewport.addEventListener('pointerup', (e) => this.onPointerUp(e));
     this.canvasViewport.addEventListener('pointercancel', () => {
       this.drag = null;
+      this.renderOverlayOnly();
     });
     this.canvasViewport.addEventListener('dblclick', () => {
       if (this.chainStart) {
@@ -523,7 +692,7 @@ export class EditorApp {
       { passive: false }
     );
 
-    // Drag & drop files onto viewport
+    // Drag & drop multiple files onto canvas
     this.canvasViewport.addEventListener('dragover', (e) => {
       e.preventDefault();
       this.canvasViewport.classList.add('drop-active');
@@ -535,16 +704,17 @@ export class EditorApp {
       e.preventDefault();
       this.canvasViewport.classList.remove('drop-active');
       const files = Array.from(e.dataTransfer?.files ?? []);
-      for (const file of files) {
-        if (isImageFile(file)) {
-          void this.handleLoadImageFile(file);
-        } else if (isJsonFile(file)) {
-          void this.handleLoadJsonFile(file);
-        }
+      const imgFiles = files.filter(isImageFile);
+      const jsonFiles = files.filter(isJsonFile);
+      if (imgFiles.length > 0) {
+        const dropWorld = this.screenToWorld(e.clientX, e.clientY);
+        void this.handleAddImageFiles(imgFiles, dropWorld);
+      }
+      if (jsonFiles.length > 0) {
+        void this.handleLoadJsonFile(jsonFiles[0]);
       }
     });
 
-    // Global keyboard shortcuts
     window.addEventListener('keydown', (e) => this.onKeyDown(e));
     window.addEventListener('keyup', (e) => {
       if (e.code === 'Space') {
@@ -555,18 +725,19 @@ export class EditorApp {
 
     window.addEventListener('resize', () => {
       this.applyTransform();
+      this.renderOverlayOnly();
     });
 
-    window.addEventListener('beforeunload', (e) => {
-      if (this.pingIntervalId !== null) {
-        window.clearInterval(this.pingIntervalId);
-      }
-      if (this.store.isDirty()) {
-        e.preventDefault();
+    // Flush IndexedDB cache immediately when hiding or leaving page
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        void this.autosaver.flush();
       }
     });
-
-    this.updateToolHint();
+    window.addEventListener('pagehide', () => {
+      if (this.pingIntervalId !== null) window.clearInterval(this.pingIntervalId);
+      void this.autosaver.flush();
+    });
   }
 
   private setTool(next: EditorTool): void {
@@ -575,23 +746,8 @@ export class EditorApp {
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tool === next);
     });
-    this.updateToolHint();
     this.updateCursor();
     this.renderOverlayOnly();
-  }
-
-  private updateToolHint(): void {
-    const hints: Record<EditorTool, string> = {
-      select:
-        '<strong>Click su una porta</strong> per aprirla/chiuderla subito. Trascina <strong>luci</strong>, <strong>raggio</strong> o <strong>estremi dei segmenti</strong>. Premi <strong>Canc</strong> per eliminare.',
-      wall:
-        'Click per iniziare un muro, click successivi per <strong>concatenare segmenti</strong>. <strong>Click destro</strong>, doppio click o <strong>Esc</strong> per chiudere la catena.',
-      door:
-        'Click punto 1 e punto 2 per posizionare una <strong>porta</strong> (calamita sui muri). Cliccala in modalità Seleziona o dalla barra destra per attivarla/disattivarla.',
-      light:
-        'Click sulla mappa per aggiungere una <strong>fonte di luce</strong>. Trascinala per spostarla e regola <strong>raggio</strong> e <strong>gradiente</strong> a destra.',
-    };
-    this.toolHintEl.innerHTML = hints[this.tool];
   }
 
   private updateCursor(): void {
@@ -603,11 +759,17 @@ export class EditorApp {
       this.canvasViewport.style.cursor = 'crosshair';
       return;
     }
+    if (this.hoveredResizeHandle) {
+      const c = this.hoveredResizeHandle.corner;
+      this.canvasViewport.style.cursor = c === 'nw' || c === 'se' ? 'nwse-resize' : 'nesw-resize';
+      return;
+    }
     if (
       this.hoveredLightId ||
       this.hoveredEndpoint ||
       this.hoveredRadiusHandle ||
-      this.hoveredSegmentId
+      this.hoveredSegmentId ||
+      (this.hoveredImageId && this.selection.imageIds.includes(this.hoveredImageId))
     ) {
       this.canvasViewport.style.cursor = 'pointer';
       return;
@@ -629,19 +791,41 @@ export class EditorApp {
 
     if (isTyping) return;
 
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      e.preventDefault();
+      const scene = this.store.getScene();
+      this.selection = {
+        lightIds: scene.lights.map((l) => l.id),
+        segmentIds: scene.segments.map((s) => s.id),
+        imageIds: scene.images.filter((i) => !i.locked).map((i) => i.id),
+      };
+      this.renderSidebar(scene);
+      this.renderOverlayOnly();
+      return;
+    }
+
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
       e.preventDefault();
       if (e.shiftKey) {
-        if (this.store.redo()) this.showToast('Operazione ripristinata');
+        if (this.store.redo()) {
+          this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+          this.showToast('Redo');
+        }
       } else {
-        if (this.store.undo()) this.showToast('Operazione annullata');
+        if (this.store.undo()) {
+          this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+          this.showToast('Undo');
+        }
       }
       return;
     }
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
       e.preventDefault();
-      if (this.store.redo()) this.showToast('Operazione ripristinata');
+      if (this.store.redo()) {
+        this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+        this.showToast('Redo');
+      }
       return;
     }
 
@@ -652,28 +836,32 @@ export class EditorApp {
       return;
     }
 
-    if (e.key === '1') this.setTool('select');
-    else if (e.key === '2') this.setTool('wall');
-    else if (e.key === '3') this.setTool('door');
-    else if (e.key === '4') this.setTool('light');
-    else if (e.key === '0') this.fitToViewport();
+    const k = e.key.toLowerCase();
+    if (k === 'v' || k === '1') this.setTool('select');
+    else if (k === 'w' || k === '2') this.setTool('wall');
+    else if (k === 'd' || k === '3') this.setTool('door');
+    else if (k === 'l' || k === '4') this.setTool('light');
+    else if (k === '0') this.fitToViewport();
+    else if (k === '+' || k === '=') this.zoomBy(1.2);
+    else if (k === '-') this.zoomBy(1 / 1.2);
     else if (e.key === 'Escape') {
+      this.closeAllPopovers();
       if (this.chainStart) {
         this.chainStart = null;
       } else {
-        this.selection = null;
+        this.selection = emptySelection();
         this.renderSidebar(this.store.getScene());
       }
       this.renderOverlayOnly();
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
-      if (this.selection) {
+      if (!isSelectionEmpty(this.selection)) {
         e.preventDefault();
-        if (this.selection.type === 'light') {
-          this.store.removeLight(this.selection.id);
-        } else {
-          this.store.removeSegment(this.selection.id);
+        const removedImages = this.selection.imageIds.length > 0;
+        this.store.removeSelection(this.selection);
+        this.selection = emptySelection();
+        if (removedImages) {
+          this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
         }
-        this.selection = null;
         this.renderSidebar(this.store.getScene());
         this.renderOverlayOnly();
       }
@@ -682,12 +870,11 @@ export class EditorApp {
 
   private screenToWorld(clientX: number, clientY: number): Point {
     const rect = this.canvasViewport.getBoundingClientRect();
-    const scene = this.store.getScene();
-    const cx = clientX - rect.left - rect.width / 2 - this.viewport.panX;
-    const cy = clientY - rect.top - rect.height / 2 - this.viewport.panY;
+    const sx = clientX - rect.left - rect.width / 2 - this.viewport.panX;
+    const sy = clientY - rect.top - rect.height / 2 - this.viewport.panY;
     return {
-      x: cx / this.viewport.zoom + scene.imageWidth / 2,
-      y: cy / this.viewport.zoom + scene.imageHeight / 2,
+      x: sx / this.viewport.zoom,
+      y: sy / this.viewport.zoom,
     };
   }
 
@@ -703,83 +890,14 @@ export class EditorApp {
       excludeSegmentId: exclude?.segmentId,
       excludeEndpoint: exclude?.end,
     });
-    this.snapIndicator = snap.snapped && snap.kind !== 'none' ? { point: snap.point, kind: snap.kind } : null;
+    this.snapIndicator =
+      snap.snapped && snap.kind !== 'none' ? { point: snap.point, kind: snap.kind } : null;
     return snap.point;
   }
 
-  private hitTest(world: Point): {
-    radiusHandleLightId: string | null;
-    lightId: string | null;
-    endpoint: { segmentId: string; end: 'start' | 'end' } | null;
-    segment: Segment | null;
-  } {
-    const scene = this.store.getScene();
-    const invZ = 1 / this.viewport.zoom;
-
-    // 1. Radius handle of currently selected light
-    if (this.selection?.type === 'light') {
-      const selLight = scene.lights.find((l) => l.id === this.selection?.id);
-      if (selLight) {
-        const handlePos = { x: selLight.x + selLight.radius, y: selLight.y };
-        if (distance(world, handlePos) <= 12 * invZ) {
-          return { radiusHandleLightId: selLight.id, lightId: null, endpoint: null, segment: null };
-        }
-      }
-    }
-
-    // 2. Light source centers
-    const lightHitRadius = 15 * invZ;
-    for (let i = scene.lights.length - 1; i >= 0; i--) {
-      const l = scene.lights[i];
-      if (distance(world, { x: l.x, y: l.y }) <= lightHitRadius) {
-        return { radiusHandleLightId: null, lightId: l.id, endpoint: null, segment: null };
-      }
-    }
-
-    // 3. Segment endpoints (prioritize currently selected segment)
-    const epRadius = 10 * invZ;
-    const orderedSegments = [...scene.segments].sort((a, b) => {
-      const aSel = this.selection?.type === 'segment' && this.selection.id === a.id ? -1 : 0;
-      const bSel = this.selection?.type === 'segment' && this.selection.id === b.id ? -1 : 0;
-      return aSel - bSel;
-    });
-    for (const seg of orderedSegments) {
-      if (distance(world, { x: seg.x1, y: seg.y1 }) <= epRadius) {
-        return {
-          radiusHandleLightId: null,
-          lightId: null,
-          endpoint: { segmentId: seg.id, end: 'start' },
-          segment: seg,
-        };
-      }
-      if (distance(world, { x: seg.x2, y: seg.y2 }) <= epRadius) {
-        return {
-          radiusHandleLightId: null,
-          lightId: null,
-          endpoint: { segmentId: seg.id, end: 'end' },
-          segment: seg,
-        };
-      }
-    }
-
-    // 4. Segment body (prefer doors slightly so clicking a doorway is effortless)
-    const segHitDist = 11 * invZ;
-    let bestSeg: Segment | null = null;
-    let bestDist = segHitDist;
-    for (const seg of scene.segments) {
-      const d = pointToSegmentDistance(world, seg);
-      const effectiveDist = seg.kind === 'door' ? d * 0.85 : d;
-      if (d <= segHitDist && effectiveDist < bestDist) {
-        bestDist = effectiveDist;
-        bestSeg = seg;
-      }
-    }
-
-    return { radiusHandleLightId: null, lightId: null, endpoint: null, segment: bestSeg };
-  }
-
   private onPointerDown(e: PointerEvent): void {
-    // Middle-click or Space+left-click -> pan
+    this.closeAllPopovers();
+
     if (e.button === 1 || (e.button === 0 && this.spacePressed)) {
       this.drag = {
         type: 'pan',
@@ -796,6 +914,7 @@ export class EditorApp {
     if (e.button !== 0) return;
 
     const world = this.screenToWorld(e.clientX, e.clientY);
+    const scene = this.store.getScene();
 
     if (this.tool === 'wall' || this.tool === 'door') {
       const snapped = this.computeSnappedPoint(world);
@@ -804,12 +923,8 @@ export class EditorApp {
       } else {
         if (distance(this.chainStart, snapped) >= 3) {
           const created = this.store.addSegment(this.chainStart, snapped, this.tool);
-          this.selection = { type: 'segment', id: created.id };
-          if (this.tool === 'wall' && this.chainWalls) {
-            this.chainStart = snapped;
-          } else {
-            this.chainStart = null;
-          }
+          this.selection = singleSelection({ type: 'segment', id: created.id });
+          this.chainStart = this.tool === 'wall' && this.chainWalls ? snapped : null;
           this.renderSidebar(this.store.getScene());
         } else {
           this.chainStart = null;
@@ -820,36 +935,51 @@ export class EditorApp {
     }
 
     if (this.tool === 'light') {
-      // If clicking an existing light, drag it instead of stacking
-      const hit = this.hitTest(world);
+      const hit = hitTestScene(scene, world, this.viewport.zoom, this.selection);
       if (hit.lightId) {
-        const light = this.store.getScene().lights.find((l) => l.id === hit.lightId);
-        if (light) {
-          this.selection = { type: 'light', id: light.id };
-          this.drag = {
-            type: 'light',
-            lightId: light.id,
-            offsetX: light.x - world.x,
-            offsetY: light.y - world.y,
-            startedTx: false,
-          };
-          this.canvasViewport.setPointerCapture(e.pointerId);
-          this.renderSidebar(this.store.getScene());
-          this.renderOverlayOnly();
-          return;
-        }
+        this.selection = singleSelection({ type: 'light', id: hit.lightId });
+        this.drag = {
+          type: 'moveSelection',
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          lastWorld: world,
+          clickedDoorId: null,
+          moved: false,
+          startedTx: false,
+        };
+        this.canvasViewport.setPointerCapture(e.pointerId);
+        this.renderSidebar(scene);
+        this.renderOverlayOnly();
+        return;
       }
 
       const added = this.store.addLight(world);
-      this.selection = { type: 'light', id: added.id };
+      this.selection = singleSelection({ type: 'light', id: added.id });
       this.renderSidebar(this.store.getScene());
       this.renderOverlayOnly();
       return;
     }
 
-    // SELECT / INTERACT mode
-    const hit = this.hitTest(world);
+    // ==================== SELECT / MARQUEE / COLLAGE MODE ====================
+    const hit = hitTestScene(scene, world, this.viewport.zoom, this.selection);
 
+    // 1. Image corner resize handle
+    if (hit.imageResizeHandle) {
+      const img = scene.images.find((i) => i.id === hit.imageResizeHandle!.imageId);
+      if (img) {
+        this.drag = {
+          type: 'resizeImage',
+          imageId: img.id,
+          corner: hit.imageResizeHandle.corner,
+          origRect: { x: img.x, y: img.y, width: img.width, height: img.height },
+          startedTx: false,
+        };
+        this.canvasViewport.setPointerCapture(e.pointerId);
+        return;
+      }
+    }
+
+    // 2. Single-light radius handle
     if (hit.radiusHandleLightId) {
       this.drag = {
         type: 'lightRadius',
@@ -860,26 +990,9 @@ export class EditorApp {
       return;
     }
 
-    if (hit.lightId) {
-      const light = this.store.getScene().lights.find((l) => l.id === hit.lightId);
-      if (light) {
-        this.selection = { type: 'light', id: light.id };
-        this.drag = {
-          type: 'light',
-          lightId: light.id,
-          offsetX: light.x - world.x,
-          offsetY: light.y - world.y,
-          startedTx: false,
-        };
-        this.canvasViewport.setPointerCapture(e.pointerId);
-        this.renderSidebar(this.store.getScene());
-        this.renderOverlayOnly();
-        return;
-      }
-    }
-
-    if (hit.endpoint) {
-      this.selection = { type: 'segment', id: hit.endpoint.segmentId };
+    // 3. Segment endpoint handle (only when not multi-selecting so dragging any selected wall moves the whole group)
+    if (hit.endpoint && !e.shiftKey && selectionCount(this.selection) <= 1) {
+      this.selection = singleSelection({ type: 'segment', id: hit.endpoint.segmentId });
       this.drag = {
         type: 'endpoint',
         segmentId: hit.endpoint.segmentId,
@@ -887,44 +1000,95 @@ export class EditorApp {
         startedTx: false,
       };
       this.canvasViewport.setPointerCapture(e.pointerId);
-      this.renderSidebar(this.store.getScene());
+      this.renderSidebar(scene);
       this.renderOverlayOnly();
       return;
     }
 
-    if (hit.segment) {
-      this.selection = { type: 'segment', id: hit.segment.id };
+    // 4. Clicked a Light or Segment
+    const directItem: SelectionItem | null = hit.lightId
+      ? { type: 'light', id: hit.lightId }
+      : hit.segment
+        ? { type: 'segment', id: hit.segment.id }
+        : null;
+
+    if (directItem) {
+      if (e.shiftKey) {
+        this.selection = toggleItemInSelection(this.selection, directItem);
+        this.renderSidebar(scene);
+        this.renderOverlayOnly();
+        return;
+      }
+
+      const alreadySelected = isItemSelected(this.selection, directItem);
+      if (!alreadySelected) {
+        this.selection = singleSelection(directItem);
+      }
+
+      const isSingleDoorClick =
+        directItem.type === 'segment' &&
+        hit.segment?.kind === 'door' &&
+        selectionCount(this.selection) === 1;
+
       this.drag = {
-        type: 'segment',
-        segmentId: hit.segment.id,
-        isDoor: hit.segment.kind === 'door',
+        type: 'moveSelection',
         startClientX: e.clientX,
         startClientY: e.clientY,
-        startWorldX: world.x,
-        startWorldY: world.y,
-        origX1: hit.segment.x1,
-        origY1: hit.segment.y1,
-        origX2: hit.segment.x2,
-        origY2: hit.segment.y2,
+        lastWorld: world,
+        clickedDoorId: isSingleDoorClick ? directItem.id : null,
         moved: false,
         startedTx: false,
       };
       this.canvasViewport.setPointerCapture(e.pointerId);
-      this.renderSidebar(this.store.getScene());
+      this.renderSidebar(scene);
       this.renderOverlayOnly();
       return;
     }
 
-    // Clicked empty background -> deselect
-    this.selection = null;
-    this.renderSidebar(this.store.getScene());
-    this.renderOverlayOnly();
+    // 5. Clicked an already-selected unlocked image -> move entire selection!
+    if (hit.image && isItemSelected(this.selection, { type: 'image', id: hit.image.id })) {
+      if (e.shiftKey) {
+        this.selection = toggleItemInSelection(this.selection, { type: 'image', id: hit.image.id });
+        this.renderSidebar(scene);
+        this.renderOverlayOnly();
+        return;
+      }
+
+      this.drag = {
+        type: 'moveSelection',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        lastWorld: world,
+        clickedDoorId: null,
+        moved: false,
+        startedTx: false,
+      };
+      this.canvasViewport.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    // 6. Empty canvas OR unselected image:
+    //    - If dragged > 4px -> Marquee Box Selection!
+    //    - If clean click on an unselected unlocked image -> selects that image!
+    //    - If clean click on empty canvas -> clears selection!
+    this.drag = {
+      type: 'marquee',
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startWorld: world,
+      currentWorld: world,
+      baseSelection: e.shiftKey ? this.selection : emptySelection(),
+      additive: e.shiftKey,
+      clickedUnselectedImageId: hit.image ? hit.image.id : null,
+      moved: false,
+    };
+    this.canvasViewport.setPointerCapture(e.pointerId);
   }
 
   private onPointerMove(e: PointerEvent): void {
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.cursorWorld = world;
-    this.cursorCoordsEl.textContent = `X: ${Math.round(world.x)} , Y: ${Math.round(world.y)}`;
+    const scene = this.store.getScene();
 
     if (this.drag) {
       switch (this.drag.type) {
@@ -932,36 +1096,62 @@ export class EditorApp {
           this.viewport.panX = this.drag.originPanX + (e.clientX - this.drag.startClientX);
           this.viewport.panY = this.drag.originPanY + (e.clientY - this.drag.startClientY);
           this.applyTransform();
+          this.renderOverlayOnly();
           break;
         }
-        case 'light': {
-          if (!this.drag.startedTx) {
-            this.store.beginTransaction();
-            this.drag.startedTx = true;
-          }
-          const nx = world.x + this.drag.offsetX;
-          const ny = world.y + this.drag.offsetY;
-          this.store.updateLight(
-            this.drag.lightId,
-            { x: nx, y: ny },
-            { recordHistory: false }
+        case 'marquee': {
+          const moveDist = Math.hypot(
+            e.clientX - this.drag.startClientX,
+            e.clientY - this.drag.startClientY
           );
+          if (moveDist > 4) {
+            this.drag.moved = true;
+          }
+          this.drag.currentWorld = world;
+          if (this.drag.moved) {
+            const rect = normalizeRect(this.drag.startWorld, this.drag.currentWorld);
+            this.selection = computeMarqueeSelection(
+              scene,
+              rect,
+              this.drag.additive ? this.drag.baseSelection : undefined
+            );
+            this.renderSidebar(scene);
+          }
+          this.renderOverlayOnly();
+          break;
+        }
+        case 'moveSelection': {
+          const moveDist = Math.hypot(
+            e.clientX - this.drag.startClientX,
+            e.clientY - this.drag.startClientY
+          );
+          if (moveDist > 4) {
+            this.drag.moved = true;
+          }
+          if (this.drag.moved) {
+            const dx = world.x - this.drag.lastWorld.x;
+            const dy = world.y - this.drag.lastWorld.y;
+            if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+              if (!this.drag.startedTx) {
+                this.store.beginTransaction();
+                this.drag.startedTx = true;
+              }
+              this.drag.lastWorld = world;
+              this.store.moveSelection(this.selection, dx, dy, { recordHistory: false });
+            }
+          }
           break;
         }
         case 'lightRadius': {
           const targetLightId = this.drag.lightId;
-          const light = this.store.getScene().lights.find((l) => l.id === targetLightId);
+          const light = scene.lights.find((l) => l.id === targetLightId);
           if (light) {
             if (!this.drag.startedTx) {
               this.store.beginTransaction();
               this.drag.startedTx = true;
             }
             const nextRadius = Math.max(10, Math.round(distance(world, { x: light.x, y: light.y })));
-            this.store.updateLight(
-              light.id,
-              { radius: nextRadius },
-              { recordHistory: false }
-            );
+            this.store.updateLight(light.id, { radius: nextRadius }, { recordHistory: false });
           }
           break;
         }
@@ -981,30 +1171,25 @@ export class EditorApp {
           this.store.updateSegment(this.drag.segmentId, patch, { recordHistory: false });
           break;
         }
-        case 'segment': {
-          const screenMove = Math.hypot(
-            e.clientX - this.drag.startClientX,
-            e.clientY - this.drag.startClientY
-          );
-          if (screenMove > 5) {
-            this.drag.moved = true;
-            if (!this.drag.startedTx) {
-              this.store.beginTransaction();
-              this.drag.startedTx = true;
-            }
-            const dx = world.x - this.drag.startWorldX;
-            const dy = world.y - this.drag.startWorldY;
-            this.store.updateSegment(
-              this.drag.segmentId,
-              {
-                x1: this.drag.origX1 + dx,
-                y1: this.drag.origY1 + dy,
-                x2: this.drag.origX2 + dx,
-                y2: this.drag.origY2 + dy,
-              },
-              { recordHistory: false }
-            );
+        case 'resizeImage': {
+          if (!this.drag.startedTx) {
+            this.store.beginTransaction();
+            this.drag.startedTx = true;
           }
+          const resized = computeResizedRect(this.drag.origRect, this.drag.corner, world, {
+            preserveAspect: e.shiftKey,
+            minSize: 32,
+          });
+          this.store.updateImage(
+            this.drag.imageId,
+            {
+              x: resized.x,
+              y: resized.y,
+              width: resized.width,
+              height: resized.height,
+            },
+            { recordHistory: false }
+          );
           break;
         }
       }
@@ -1016,16 +1201,20 @@ export class EditorApp {
       this.computeSnappedPoint(world);
       this.hoveredLightId = null;
       this.hoveredSegmentId = null;
+      this.hoveredImageId = null;
       this.hoveredEndpoint = null;
       this.hoveredRadiusHandle = false;
+      this.hoveredResizeHandle = null;
       this.renderOverlayOnly();
     } else {
       this.snapIndicator = null;
-      const hit = this.hitTest(world);
+      const hit = hitTestScene(scene, world, this.viewport.zoom, this.selection);
+      this.hoveredResizeHandle = hit.imageResizeHandle;
       this.hoveredRadiusHandle = hit.radiusHandleLightId !== null;
       this.hoveredLightId = hit.lightId;
       this.hoveredEndpoint = hit.endpoint;
       this.hoveredSegmentId = hit.segment?.id ?? null;
+      this.hoveredImageId = hit.image?.id ?? null;
       this.updateCursor();
       this.renderOverlayOnly();
     }
@@ -1041,25 +1230,65 @@ export class EditorApp {
       this.canvasViewport.releasePointerCapture(e.pointerId);
     }
 
-    // Clean click (without drag) on a Door toggles it open/closed immediately!
-    if (finished.type === 'segment' && finished.isDoor && !finished.moved) {
-      const toggled = this.store.toggleDoor(finished.segmentId);
-      if (toggled) {
-        this.showToast(
-          toggled.open
-            ? `${toggled.label ?? 'Porta'} aperta (luce passante)`
-            : `${toggled.label ?? 'Porta'} chiusa (blocca luce)`
-        );
+    if (finished.type === 'moveSelection' && finished.clickedDoorId && !finished.moved) {
+      this.store.toggleDoor(finished.clickedDoorId);
+    } else if (finished.type === 'marquee' && !finished.moved) {
+      if (finished.clickedUnselectedImageId) {
+        const imgItem: SelectionItem = { type: 'image', id: finished.clickedUnselectedImageId };
+        this.selection = finished.additive
+          ? toggleItemInSelection(finished.baseSelection, imgItem)
+          : singleSelection(imgItem);
+      } else if (!finished.additive) {
+        this.selection = emptySelection();
       }
+      this.renderSidebar(this.store.getScene());
     }
 
     this.updateCursor();
     this.renderOverlayOnly();
   }
 
-  private syncStageDimensions(scene: SceneData): void {
-    this.stageLayer.style.width = `${scene.imageWidth}px`;
-    this.stageLayer.style.height = `${scene.imageHeight}px`;
+  /**
+   * Reconciles `<img>` nodes inside `#editor-images-layer` without replacing unchanged GIF nodes.
+   */
+  private syncImageDom(scene: SceneData): void {
+    const existing = new Map<string, HTMLImageElement>();
+    this.imagesLayer.querySelectorAll<HTMLImageElement>('img[data-img-id]').forEach((el) => {
+      existing.set(el.dataset.imgId!, el);
+    });
+
+    const activeIds = new Set<string>();
+    scene.images.forEach((item, index) => {
+      const url = this.imageUrls.get(item.id);
+      if (!url) return;
+      activeIds.add(item.id);
+
+      let el = existing.get(item.id);
+      if (!el) {
+        el = document.createElement('img');
+        el.className = 'collage-image';
+        el.dataset.imgId = item.id;
+        el.alt = '';
+        el.draggable = false;
+        el.src = url;
+        this.imagesLayer.appendChild(el);
+      } else if (el.src !== url) {
+        el.src = url;
+      }
+
+      el.style.left = `${item.x}px`;
+      el.style.top = `${item.y}px`;
+      el.style.width = `${item.width}px`;
+      el.style.height = `${item.height}px`;
+      el.style.opacity = String(item.opacity);
+      el.style.zIndex = String(index + 1);
+    });
+
+    for (const [id, el] of existing.entries()) {
+      if (!activeIds.has(id)) {
+        el.remove();
+      }
+    }
   }
 
   private renderCanvas(): void {
@@ -1068,180 +1297,458 @@ export class EditorApp {
   }
 
   private renderLightingOnly(): void {
+    const rect = this.canvasViewport.getBoundingClientRect();
     this.renderer.renderLightingMask(this.lightingCanvas, this.store.getScene(), {
       fogOpacity: this.gmFogOpacity,
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
+      clipToImages: true,
     });
   }
 
   private renderOverlayOnly(): void {
+    const rect = this.canvasViewport.getBoundingClientRect();
     const draftEnd =
       this.chainStart && this.cursorWorld
         ? (this.snapIndicator?.point ?? this.cursorWorld)
+        : null;
+
+    const marqueeRect =
+      this.drag?.type === 'marquee' && this.drag.moved
+        ? normalizeRect(this.drag.startWorld, this.drag.currentWorld)
         : null;
 
     this.renderer.renderEditorOverlay(this.overlayCanvas, this.store.getScene(), {
       selection: this.selection,
       hoveredSegmentId: this.hoveredSegmentId,
       hoveredLightId: this.hoveredLightId,
+      hoveredImageId: this.hoveredImageId,
       hoveredEndpoint: this.hoveredEndpoint,
       hoveredRadiusHandle: this.hoveredRadiusHandle,
+      hoveredResizeHandle: this.hoveredResizeHandle,
       draftLine:
         this.chainStart && draftEnd && (this.tool === 'wall' || this.tool === 'door')
           ? { start: this.chainStart, end: draftEnd, kind: this.tool }
           : null,
       snapIndicator: this.snapIndicator,
-      zoom: this.viewport.zoom,
+      marqueeRect,
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
       showLightRadii: this.showLightRadii,
     });
   }
 
   private updateTopbarState(scene: SceneData, dirty: boolean): void {
-    this.fileBadgeName.textContent = scene.imageName ?? 'Mappa senza nome';
+    this.fileNameEl.textContent = scene.imageName ?? 'Untitled';
     this.dirtyDot.classList.toggle('active', dirty);
     this.btnUndo.disabled = !this.store.canUndo();
     this.btnRedo.disabled = !this.store.canRedo();
-
-    const wallsCount = scene.segments.filter((s) => s.kind === 'wall').length;
-    const doorsCount = scene.segments.filter((s) => s.kind === 'door').length;
-    this.statsEl.textContent = `Muri: ${wallsCount} · Porte: ${doorsCount} · Luci: ${scene.lights.length}`;
   }
 
   private renderSidebar(scene: SceneData): void {
-    this.renderInspector(scene);
+    this.renderSelectionCard(scene);
+    this.renderImagesList(scene);
     this.renderDoorsList(scene);
     this.renderLightsList(scene);
   }
 
-  private renderInspector(scene: SceneData): void {
-    if (!this.selection) {
-      this.inspectorBodyEl.innerHTML = `
-        <div class="inspector-empty">
-          Seleziona una <strong>luce</strong>, un <strong>muro</strong> o una <strong>porta</strong> sulla mappa (o dalle liste sotto) per modificarne le proprietà.
-        </div>
-      `;
+  private renderSelectionCard(scene: SceneData): void {
+    const total = selectionCount(this.selection);
+    if (total === 0) {
+      this.mountedInspectorKey = null;
+      this.selectionCard.style.display = 'none';
+      this.selectionCard.innerHTML = '';
       return;
     }
 
-    if (this.selection.type === 'light') {
-      const light = scene.lights.find((l) => l.id === this.selection?.id);
-      if (!light) {
-        this.selection = null;
-        this.renderInspector(scene);
-        return;
+    this.selectionCard.style.display = 'flex';
+
+    if (total > 1) {
+      const bulkKey = `bulk:${this.selection.imageIds.join(',')}|${this.selection.segmentIds.join(',')}|${this.selection.lightIds.join(',')}`;
+      if (this.mountedInspectorKey !== bulkKey) {
+        this.mountedInspectorKey = bulkKey;
+        this.renderBulkInspector(scene);
       }
-      this.renderLightInspector(light);
       return;
     }
 
-    const seg = scene.segments.find((s) => s.id === this.selection?.id);
-    if (!seg) {
-      this.selection = null;
-      this.renderInspector(scene);
-      return;
+    const single = getSingleSelectedItem(this.selection)!;
+    if (single.type === 'light') {
+      const light = scene.lights.find((l) => l.id === single.id);
+      if (!light) return;
+      const key = `light:${light.id}`;
+      if (this.mountedInspectorKey === key) {
+        this.patchLightInspector(light);
+      } else {
+        this.mountedInspectorKey = key;
+        this.renderLightInspector(light);
+      }
+    } else if (single.type === 'segment') {
+      const seg = scene.segments.find((s) => s.id === single.id);
+      if (!seg) return;
+      const key = `segment:${seg.id}:${seg.kind}`;
+      if (this.mountedInspectorKey === key) {
+        this.patchSegmentInspector(seg);
+      } else {
+        this.mountedInspectorKey = key;
+        this.renderSegmentInspector(seg);
+      }
+    } else {
+      const img = scene.images.find((i) => i.id === single.id);
+      if (!img) return;
+      const key = `image:${img.id}`;
+      if (this.mountedInspectorKey === key) {
+        this.patchImageInspector(img);
+      } else {
+        this.mountedInspectorKey = key;
+        this.renderImageInspector(img);
+      }
     }
-    this.renderSegmentInspector(seg);
   }
 
-  private renderLightInspector(light: LightSource): void {
-    this.inspectorBodyEl.innerHTML = `
-      <div class="field-group">
-        <label class="field-label" for="inp-light-label">Nome fonte di luce</label>
-        <input id="inp-light-label" class="text-input" type="text" value="${escapeAttr(light.label ?? '')}" placeholder="Es. Torcia, Lanterna" />
-      </div>
+  private renderBulkInspector(scene: SceneData): void {
+    const total = selectionCount(this.selection);
+    const selLights = scene.lights.filter((l) => this.selection.lightIds.includes(l.id));
+    const selDoors = scene.segments.filter(
+      (s) => s.kind === 'door' && this.selection.segmentIds.includes(s.id)
+    );
 
-      <label class="toggle-row">
-        <span>Luce accesa</span>
-        <input id="inp-light-enabled" type="checkbox" ${light.enabled ? 'checked' : ''} />
-      </label>
+    const parts: string[] = [];
+    if (this.selection.imageIds.length) parts.push(`${this.selection.imageIds.length} img`);
+    if (this.selection.segmentIds.length) parts.push(`${this.selection.segmentIds.length} seg`);
+    if (selLights.length) parts.push(`${selLights.length} light`);
 
-      <label class="toggle-row">
-        <span>Gradiente sfumato</span>
-        <input id="inp-light-gradient" type="checkbox" ${light.gradient ? 'checked' : ''} />
-      </label>
-
-      <div class="range-group">
-        <div class="range-header">
-          <span>Raggio illuminato</span>
-          <strong id="lbl-light-radius">${Math.round(light.radius)} px</strong>
-        </div>
-        <input id="inp-light-radius-range" type="range" min="15" max="1400" step="5" value="${Math.round(light.radius)}" />
-      </div>
-
-      <div class="field-row">
-        <div class="field-group">
-          <label class="field-label" for="inp-light-radius-num">Raggio (px)</label>
-          <input id="inp-light-radius-num" class="num-input" type="number" min="10" max="5000" value="${Math.round(light.radius)}" />
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="inp-light-intensity">Intensità (%)</label>
-          <input id="inp-light-intensity" class="num-input" type="number" min="10" max="100" value="${Math.round(light.intensity * 100)}" />
+    this.selectionCard.innerHTML = `
+      <div class="dock-header">
+        <span class="dock-title">${total} Selected</span>
+        <div class="dock-actions">
+          <button type="button" class="icon-btn compact danger" id="btn-del-bulk" title="Delete selected">${ICONS.trash}</button>
         </div>
       </div>
 
-      <div class="field-row">
-        <div class="field-group">
-          <label class="field-label" for="inp-light-x">Posizione X</label>
-          <input id="inp-light-x" class="num-input" type="number" value="${Math.round(light.x)}" />
+      <div class="prop-label">${parts.join(' · ')}</div>
+
+      ${
+        selLights.length > 0
+          ? `
+        <div class="prop-row">
+          <span class="prop-label">Power</span>
+          <div class="segmented" style="width: 112px;">
+            <button type="button" class="seg-btn" data-bulk-power="on">On</button>
+            <button type="button" class="seg-btn" data-bulk-power="off">Off</button>
+          </div>
         </div>
-        <div class="field-group">
-          <label class="field-label" for="inp-light-y">Posizione Y</label>
-          <input id="inp-light-y" class="num-input" type="number" value="${Math.round(light.y)}" />
+        <div class="prop-row">
+          <span class="prop-label">Falloff</span>
+          <div class="segmented" style="width: 112px;">
+            <button type="button" class="seg-btn" data-bulk-falloff="soft">Soft</button>
+            <button type="button" class="seg-btn" data-bulk-falloff="hard">Hard</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        selDoors.length > 0
+          ? `
+        <div class="prop-row">
+          <span class="prop-label">Doors</span>
+          <div class="segmented" style="width: 112px;">
+            <button type="button" class="seg-btn" data-bulk-door="closed">Closed</button>
+            <button type="button" class="seg-btn" data-bulk-door="open">Open</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+    `;
+
+    this.selectionCard.querySelector('#btn-del-bulk')?.addEventListener('click', () => {
+      const hadImages = this.selection.imageIds.length > 0;
+      this.store.removeSelection(this.selection);
+      this.selection = emptySelection();
+      if (hadImages) {
+        this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+      }
+      this.renderSidebar(this.store.getScene());
+      this.renderOverlayOnly();
+    });
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-bulk-power]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.setLightsPatchBulk(this.selection.lightIds, {
+          enabled: btn.dataset.bulkPower === 'on',
+        });
+      });
+    });
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-bulk-falloff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.setLightsPatchBulk(this.selection.lightIds, {
+          gradient: btn.dataset.bulkFalloff === 'soft',
+        });
+      });
+    });
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-bulk-door]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.setDoorsStateBulk(
+          selDoors.map((d) => d.id),
+          btn.dataset.bulkDoor === 'open'
+        );
+      });
+    });
+  }
+
+  private renderImageInspector(img: MapImageItem): void {
+    const id = img.id;
+    this.selectionCard.innerHTML = `
+      <div class="dock-header">
+        <span class="dock-title">Image</span>
+        <div class="dock-actions">
+          <button type="button" class="icon-btn compact" id="btn-img-up" title="Bring forward">${ICONS.arrowUp}</button>
+          <button type="button" class="icon-btn compact" id="btn-img-down" title="Send backward">${ICONS.arrowDown}</button>
+          <button type="button" class="icon-btn compact ${img.locked ? 'toggle-on' : ''}" id="btn-img-lock" title="${img.locked ? 'Unlock' : 'Lock'}">${img.locked ? ICONS.lock : ICONS.unlock}</button>
+          <button type="button" class="icon-btn compact danger" id="btn-img-del" title="Delete">${ICONS.trash}</button>
         </div>
       </div>
 
-      <div class="field-row">
-        <button type="button" class="btn" id="btn-dup-light">Duplica</button>
-        <button type="button" class="btn btn-danger" id="btn-del-light">Elimina</button>
+      <input id="inp-img-name" class="text-input" type="text" value="${escapeAttr(img.name)}" placeholder="Name" />
+
+      <div class="slider-row">
+        <div class="slider-head">
+          <span class="prop-label">Opacity</span>
+          <span class="slider-val" id="val-img-opacity">${Math.round(img.opacity * 100)}%</span>
+        </div>
+        <input id="inp-img-opacity" class="slim-slider" type="range" min="10" max="100" step="5" value="${Math.round(img.opacity * 100)}" />
+      </div>
+
+      <div class="prop-grid-2">
+        <label class="field-inline">
+          <span class="field-prefix">X</span>
+          <input id="inp-img-x" class="num-input" type="number" value="${Math.round(img.x)}" />
+        </label>
+        <label class="field-inline">
+          <span class="field-prefix">Y</span>
+          <input id="inp-img-y" class="num-input" type="number" value="${Math.round(img.y)}" />
+        </label>
+      </div>
+
+      <div class="prop-grid-2">
+        <label class="field-inline">
+          <span class="field-prefix">W</span>
+          <input id="inp-img-w" class="num-input" type="number" min="24" value="${Math.round(img.width)}" />
+        </label>
+        <label class="field-inline">
+          <span class="field-prefix">H</span>
+          <input id="inp-img-h" class="num-input" type="number" min="24" value="${Math.round(img.height)}" />
+        </label>
       </div>
     `;
 
-    const id = light.id;
-    const inpLabel = this.inspectorBodyEl.querySelector('#inp-light-label') as HTMLInputElement;
-    const inpEnabled = this.inspectorBodyEl.querySelector('#inp-light-enabled') as HTMLInputElement;
-    const inpGradient = this.inspectorBodyEl.querySelector('#inp-light-gradient') as HTMLInputElement;
-    const inpRadiusRange = this.inspectorBodyEl.querySelector('#inp-light-radius-range') as HTMLInputElement;
-    const inpRadiusNum = this.inspectorBodyEl.querySelector('#inp-light-radius-num') as HTMLInputElement;
-    const inpIntensity = this.inspectorBodyEl.querySelector('#inp-light-intensity') as HTMLInputElement;
-    const inpX = this.inspectorBodyEl.querySelector('#inp-light-x') as HTMLInputElement;
-    const inpY = this.inspectorBodyEl.querySelector('#inp-light-y') as HTMLInputElement;
+    const inpName = this.selectionCard.querySelector('#inp-img-name') as HTMLInputElement;
+    inpName.addEventListener('change', () => {
+      const trimmed = inpName.value.trim();
+      if (trimmed) this.store.updateImage(id, { name: trimmed });
+    });
 
+    const inpOpacity = this.selectionCard.querySelector('#inp-img-opacity') as HTMLInputElement;
+    let opTx = false;
+    inpOpacity.addEventListener('pointerdown', () => {
+      if (!opTx) {
+        this.store.beginTransaction();
+        opTx = true;
+      }
+    });
+    inpOpacity.addEventListener('input', () => {
+      this.store.updateImage(id, { opacity: Number(inpOpacity.value) / 100 }, { recordHistory: false });
+    });
+    inpOpacity.addEventListener('change', () => {
+      opTx = false;
+    });
+
+    const inpX = this.selectionCard.querySelector('#inp-img-x') as HTMLInputElement;
+    const inpY = this.selectionCard.querySelector('#inp-img-y') as HTMLInputElement;
+    const inpW = this.selectionCard.querySelector('#inp-img-w') as HTMLInputElement;
+    const inpH = this.selectionCard.querySelector('#inp-img-h') as HTMLInputElement;
+
+    inpX.addEventListener('change', () => {
+      const v = Number(inpX.value);
+      if (Number.isFinite(v)) this.store.updateImage(id, { x: v });
+    });
+    inpY.addEventListener('change', () => {
+      const v = Number(inpY.value);
+      if (Number.isFinite(v)) this.store.updateImage(id, { y: v });
+    });
+    inpW.addEventListener('change', () => {
+      const v = Number(inpW.value);
+      if (Number.isFinite(v) && v >= 24) this.store.updateImage(id, { width: v });
+    });
+    inpH.addEventListener('change', () => {
+      const v = Number(inpH.value);
+      if (Number.isFinite(v) && v >= 24) this.store.updateImage(id, { height: v });
+    });
+
+    this.selectionCard.querySelector('#btn-img-up')?.addEventListener('click', () => {
+      this.store.reorderImage(id, 'forward');
+    });
+    this.selectionCard.querySelector('#btn-img-down')?.addEventListener('click', () => {
+      this.store.reorderImage(id, 'backward');
+    });
+    this.selectionCard.querySelector('#btn-img-lock')?.addEventListener('click', () => {
+      const latest = this.store.getScene().images.find((i) => i.id === id);
+      if (latest) this.store.updateImage(id, { locked: !latest.locked });
+    });
+    this.selectionCard.querySelector('#btn-img-del')?.addEventListener('click', () => {
+      this.store.removeImage(id);
+      this.selection = emptySelection();
+      this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+      this.renderSidebar(this.store.getScene());
+      this.renderOverlayOnly();
+    });
+  }
+
+  private patchImageInspector(img: MapImageItem): void {
+    const active = document.activeElement;
+    const inpName = this.selectionCard.querySelector('#inp-img-name') as HTMLInputElement | null;
+    if (inpName && active !== inpName) inpName.value = img.name;
+
+    const opPct = String(Math.round(img.opacity * 100));
+    const inpOp = this.selectionCard.querySelector('#inp-img-opacity') as HTMLInputElement | null;
+    if (inpOp && active !== inpOp) inpOp.value = opPct;
+    const valOp = this.selectionCard.querySelector('#val-img-opacity');
+    if (valOp) valOp.textContent = `${opPct}%`;
+
+    const inpX = this.selectionCard.querySelector('#inp-img-x') as HTMLInputElement | null;
+    const inpY = this.selectionCard.querySelector('#inp-img-y') as HTMLInputElement | null;
+    const inpW = this.selectionCard.querySelector('#inp-img-w') as HTMLInputElement | null;
+    const inpH = this.selectionCard.querySelector('#inp-img-h') as HTMLInputElement | null;
+    if (inpX && active !== inpX) inpX.value = String(Math.round(img.x));
+    if (inpY && active !== inpY) inpY.value = String(Math.round(img.y));
+    if (inpW && active !== inpW) inpW.value = String(Math.round(img.width));
+    if (inpH && active !== inpH) inpH.value = String(Math.round(img.height));
+
+    const btnLock = this.selectionCard.querySelector('#btn-img-lock') as HTMLButtonElement | null;
+    if (btnLock) {
+      btnLock.classList.toggle('toggle-on', img.locked);
+      btnLock.title = img.locked ? 'Unlock' : 'Lock';
+      btnLock.innerHTML = img.locked ? ICONS.lock : ICONS.unlock;
+    }
+  }
+
+  private renderLightInspector(light: LightSource): void {
+    const id = light.id;
+    this.selectionCard.innerHTML = `
+      <div class="dock-header">
+        <span class="dock-title">Light</span>
+        <div class="dock-actions">
+          <button type="button" class="icon-btn compact" id="btn-dup-light" title="Duplicate">${ICONS.copy}</button>
+          <button type="button" class="icon-btn compact danger" id="btn-del-light" title="Delete">${ICONS.trash}</button>
+        </div>
+      </div>
+
+      <input id="inp-light-label" class="text-input" type="text" value="${escapeAttr(light.label ?? '')}" placeholder="Name" />
+
+      <div class="prop-row">
+        <span class="prop-label">Power</span>
+        <div class="segmented" style="width: 112px;">
+          <button type="button" class="seg-btn ${light.enabled ? 'active' : ''}" data-power="on">On</button>
+          <button type="button" class="seg-btn ${!light.enabled ? 'active' : ''}" data-power="off">Off</button>
+        </div>
+      </div>
+
+      <div class="prop-row">
+        <span class="prop-label">Falloff</span>
+        <div class="segmented" style="width: 112px;">
+          <button type="button" class="seg-btn ${light.gradient ? 'active' : ''}" data-falloff="soft">Soft</button>
+          <button type="button" class="seg-btn ${!light.gradient ? 'active' : ''}" data-falloff="hard">Hard</button>
+        </div>
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head">
+          <span class="prop-label">Radius</span>
+          <span class="slider-val" id="val-light-radius">${Math.round(light.radius)} px</span>
+        </div>
+        <input id="inp-light-radius-range" class="slim-slider" type="range" min="15" max="1400" step="5" value="${Math.round(light.radius)}" />
+      </div>
+
+      <div class="slider-row">
+        <div class="slider-head">
+          <span class="prop-label">Intensity</span>
+          <span class="slider-val" id="val-light-intensity">${Math.round(light.intensity * 100)}%</span>
+        </div>
+        <input id="inp-light-intensity" class="slim-slider" type="range" min="10" max="100" step="5" value="${Math.round(light.intensity * 100)}" />
+      </div>
+
+      <div class="prop-grid-2">
+        <label class="field-inline">
+          <span class="field-prefix">X</span>
+          <input id="inp-light-x" class="num-input" type="number" value="${Math.round(light.x)}" />
+        </label>
+        <label class="field-inline">
+          <span class="field-prefix">Y</span>
+          <input id="inp-light-y" class="num-input" type="number" value="${Math.round(light.y)}" />
+        </label>
+      </div>
+    `;
+
+    const inpLabel = this.selectionCard.querySelector('#inp-light-label') as HTMLInputElement;
     inpLabel.addEventListener('change', () => {
       this.store.updateLight(id, { label: inpLabel.value.trim() || undefined });
     });
-    inpEnabled.addEventListener('change', () => {
-      this.store.updateLight(id, { enabled: inpEnabled.checked });
-    });
-    inpGradient.addEventListener('change', () => {
-      this.store.updateLight(id, { gradient: inpGradient.checked });
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-power]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.updateLight(id, { enabled: btn.dataset.power === 'on' });
+      });
     });
 
-    let radiusTxOpen = false;
-    inpRadiusRange.addEventListener('pointerdown', () => {
-      if (!radiusTxOpen) {
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-falloff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.updateLight(id, { gradient: btn.dataset.falloff === 'soft' });
+      });
+    });
+
+    const inpRadius = this.selectionCard.querySelector('#inp-light-radius-range') as HTMLInputElement;
+    let radiusTx = false;
+    inpRadius.addEventListener('pointerdown', () => {
+      if (!radiusTx) {
         this.store.beginTransaction();
-        radiusTxOpen = true;
+        radiusTx = true;
       }
     });
-    inpRadiusRange.addEventListener('input', () => {
-      const r = Number(inpRadiusRange.value);
-      this.store.updateLight(id, { radius: r }, { recordHistory: false });
+    inpRadius.addEventListener('input', () => {
+      this.store.updateLight(id, { radius: Number(inpRadius.value) }, { recordHistory: false });
     });
-    inpRadiusRange.addEventListener('change', () => {
-      radiusTxOpen = false;
+    inpRadius.addEventListener('change', () => {
+      radiusTx = false;
     });
 
-    inpRadiusNum.addEventListener('change', () => {
-      const r = Number(inpRadiusNum.value);
-      if (Number.isFinite(r) && r >= 5) {
-        this.store.updateLight(id, { radius: r });
+    const inpIntensity = this.selectionCard.querySelector('#inp-light-intensity') as HTMLInputElement;
+    let intensityTx = false;
+    inpIntensity.addEventListener('pointerdown', () => {
+      if (!intensityTx) {
+        this.store.beginTransaction();
+        intensityTx = true;
       }
+    });
+    inpIntensity.addEventListener('input', () => {
+      this.store.updateLight(
+        id,
+        { intensity: Number(inpIntensity.value) / 100 },
+        { recordHistory: false }
+      );
     });
     inpIntensity.addEventListener('change', () => {
-      const pct = Number(inpIntensity.value);
-      if (Number.isFinite(pct)) {
-        this.store.updateLight(id, { intensity: Math.max(0.1, Math.min(1, pct / 100)) });
-      }
+      intensityTx = false;
     });
+
+    const inpX = this.selectionCard.querySelector('#inp-light-x') as HTMLInputElement;
+    const inpY = this.selectionCard.querySelector('#inp-light-y') as HTMLInputElement;
     inpX.addEventListener('change', () => {
       const val = Number(inpX.value);
       if (Number.isFinite(val)) this.store.updateLight(id, { x: val });
@@ -1251,105 +1758,179 @@ export class EditorApp {
       if (Number.isFinite(val)) this.store.updateLight(id, { y: val });
     });
 
-    this.inspectorBodyEl.querySelector('#btn-dup-light')?.addEventListener('click', () => {
+    this.selectionCard.querySelector('#btn-dup-light')?.addEventListener('click', () => {
       const dup = this.store.duplicateLight(id);
       if (dup) {
-        this.selection = { type: 'light', id: dup.id };
+        this.selection = singleSelection({ type: 'light', id: dup.id });
         this.renderSidebar(this.store.getScene());
         this.renderOverlayOnly();
       }
     });
-    this.inspectorBodyEl.querySelector('#btn-del-light')?.addEventListener('click', () => {
+
+    this.selectionCard.querySelector('#btn-del-light')?.addEventListener('click', () => {
       this.store.removeLight(id);
-      this.selection = null;
+      this.selection = emptySelection();
       this.renderSidebar(this.store.getScene());
       this.renderOverlayOnly();
     });
   }
 
+  private patchLightInspector(light: LightSource): void {
+    const active = document.activeElement;
+    const inpLabel = this.selectionCard.querySelector('#inp-light-label') as HTMLInputElement | null;
+    if (inpLabel && active !== inpLabel) inpLabel.value = light.label ?? '';
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-power]').forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.power === 'on') === light.enabled);
+    });
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-falloff]').forEach((btn) => {
+      btn.classList.toggle('active', (btn.dataset.falloff === 'soft') === light.gradient);
+    });
+
+    const radStr = String(Math.round(light.radius));
+    const inpRad = this.selectionCard.querySelector('#inp-light-radius-range') as HTMLInputElement | null;
+    if (inpRad && active !== inpRad) inpRad.value = radStr;
+    const valRad = this.selectionCard.querySelector('#val-light-radius');
+    if (valRad) valRad.textContent = `${radStr} px`;
+
+    const intStr = String(Math.round(light.intensity * 100));
+    const inpInt = this.selectionCard.querySelector('#inp-light-intensity') as HTMLInputElement | null;
+    if (inpInt && active !== inpInt) inpInt.value = intStr;
+    const valInt = this.selectionCard.querySelector('#val-light-intensity');
+    if (valInt) valInt.textContent = `${intStr}%`;
+
+    const inpX = this.selectionCard.querySelector('#inp-light-x') as HTMLInputElement | null;
+    const inpY = this.selectionCard.querySelector('#inp-light-y') as HTMLInputElement | null;
+    if (inpX && active !== inpX) inpX.value = String(Math.round(light.x));
+    if (inpY && active !== inpY) inpY.value = String(Math.round(light.y));
+  }
+
   private renderSegmentInspector(seg: Segment): void {
     const isDoor = seg.kind === 'door';
-    this.inspectorBodyEl.innerHTML = `
-      <div style="display:flex; align-items:center; justify-content:space-between;">
-        <strong>${isDoor ? '🚪 Porta' : '╱ Segmento Muro'}</strong>
-        ${
-          isDoor
-            ? `<span class="pill ${seg.open ? 'pill-open' : 'pill-closed'}">${seg.open ? 'Aperta (disattiva)' : 'Chiusa (attiva)'}</span>`
-            : `<span class="pill pill-off">Blocca luce</span>`
-        }
+    const id = seg.id;
+
+    this.selectionCard.innerHTML = `
+      <div class="dock-header">
+        <span class="dock-title">${isDoor ? 'Door' : 'Wall'}</span>
+        <div class="dock-actions">
+          <button type="button" class="icon-btn compact" id="btn-convert-seg" title="${isDoor ? 'Convert to Wall' : 'Convert to Door'}">${ICONS.swap}</button>
+          <button type="button" class="icon-btn compact danger" id="btn-del-seg" title="Delete">${ICONS.trash}</button>
+        </div>
       </div>
 
       ${
         isDoor
           ? `
-        <div class="field-group">
-          <label class="field-label" for="inp-seg-label">Nome porta</label>
-          <input id="inp-seg-label" class="text-input" type="text" value="${escapeAttr(seg.label ?? '')}" placeholder="Es. Porta Nord" />
+        <input id="inp-seg-label" class="text-input" type="text" value="${escapeAttr(seg.label ?? '')}" placeholder="Name" />
+        <div class="segmented">
+          <button type="button" class="seg-btn ${!seg.open ? 'active-amber' : ''}" data-door-state="closed">Closed</button>
+          <button type="button" class="seg-btn ${seg.open ? 'active-green' : ''}" data-door-state="open">Open</button>
         </div>
-        <button type="button" class="btn ${seg.open ? 'btn-amber' : 'btn-green'} btn-block" id="btn-toggle-door">
-          ${seg.open ? '🔒 Chiudi Porta (blocca luce)' : '🔓 Apri Porta (lascia passare luce)'}
-        </button>
       `
           : ''
       }
-
-      <div class="field-group">
-        <span class="field-label">Coordinate: (${Math.round(seg.x1)}, ${Math.round(seg.y1)}) → (${Math.round(seg.x2)}, ${Math.round(seg.y2)})</span>
-      </div>
-
-      <div class="field-row">
-        <button type="button" class="btn" id="btn-convert-seg">
-          ${isDoor ? 'Converti in Muro' : 'Converti in Porta'}
-        </button>
-        <button type="button" class="btn btn-danger" id="btn-del-seg">Elimina</button>
-      </div>
     `;
 
-    const id = seg.id;
-    const inpLabel = this.inspectorBodyEl.querySelector('#inp-seg-label') as HTMLInputElement | null;
+    const inpLabel = this.selectionCard.querySelector('#inp-seg-label') as HTMLInputElement | null;
     inpLabel?.addEventListener('change', () => {
       this.store.updateSegment(id, { label: inpLabel.value.trim() || undefined });
     });
 
-    this.inspectorBodyEl.querySelector('#btn-toggle-door')?.addEventListener('click', () => {
-      this.store.toggleDoor(id);
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-door-state]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.updateSegment(id, { open: btn.dataset.doorState === 'open' });
+      });
     });
-    this.inspectorBodyEl.querySelector('#btn-convert-seg')?.addEventListener('click', () => {
+
+    this.selectionCard.querySelector('#btn-convert-seg')?.addEventListener('click', () => {
       this.store.updateSegment(id, {
         kind: isDoor ? 'wall' : 'door',
         open: false,
-        label: isDoor ? undefined : 'Porta',
+        label: isDoor ? undefined : 'Door',
       });
     });
-    this.inspectorBodyEl.querySelector('#btn-del-seg')?.addEventListener('click', () => {
+
+    this.selectionCard.querySelector('#btn-del-seg')?.addEventListener('click', () => {
       this.store.removeSegment(id);
-      this.selection = null;
+      this.selection = emptySelection();
       this.renderSidebar(this.store.getScene());
       this.renderOverlayOnly();
     });
   }
 
+  private patchSegmentInspector(seg: Segment): void {
+    const active = document.activeElement;
+    const inpLabel = this.selectionCard.querySelector('#inp-seg-label') as HTMLInputElement | null;
+    if (inpLabel && active !== inpLabel) inpLabel.value = seg.label ?? '';
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-door-state]').forEach((btn) => {
+      const isOpenBtn = btn.dataset.doorState === 'open';
+      btn.classList.toggle('active-green', isOpenBtn && seg.open);
+      btn.classList.toggle('active-amber', !isOpenBtn && !seg.open);
+    });
+  }
+
+  private renderImagesList(scene: SceneData): void {
+    this.imagesCountEl.textContent = String(scene.images.length);
+    if (scene.images.length === 0) {
+      this.imagesListEl.innerHTML = '';
+      return;
+    }
+
+    // Display topmost layer first
+    const reversed = [...scene.images].reverse();
+    this.imagesListEl.innerHTML = reversed
+      .map((img) => {
+        const selected = this.selection.imageIds.includes(img.id);
+        return `
+          <div class="list-row ${selected ? 'selected' : ''}" data-select-img="${escapeAttr(img.id)}">
+            <span class="list-name">${escapeHtml(img.name)}</span>
+            <button type="button" class="icon-btn compact ${img.locked ? 'toggle-on' : ''}" data-lock-img="${escapeAttr(img.id)}" title="${img.locked ? 'Unlock' : 'Lock'}">
+              ${img.locked ? ICONS.lock : ICONS.unlock}
+            </button>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.imagesListEl.querySelectorAll<HTMLElement>('[data-select-img]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        const item: SelectionItem = { type: 'image', id: el.dataset.selectImg! };
+        this.selection = (e as MouseEvent).shiftKey
+          ? toggleItemInSelection(this.selection, item)
+          : singleSelection(item);
+        this.renderSidebar(this.store.getScene());
+        this.renderOverlayOnly();
+      });
+    });
+
+    this.imagesListEl.querySelectorAll<HTMLButtonElement>('[data-lock-img]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.lockImg!;
+        const img = this.store.getScene().images.find((i) => i.id === id);
+        if (img) this.store.updateImage(id, { locked: !img.locked });
+      });
+    });
+  }
+
   private renderDoorsList(scene: SceneData): void {
     const doors = scene.segments.filter((s) => s.kind === 'door');
-    const countEl = this.root.querySelector('#doors-count');
-    if (countEl) countEl.textContent = String(doors.length);
+    this.doorsCountEl.textContent = String(doors.length);
 
     if (doors.length === 0) {
-      this.doorsListEl.innerHTML = `<div class="inspector-empty">Nessuna porta inserita.</div>`;
+      this.doorsListEl.innerHTML = '';
       return;
     }
 
     this.doorsListEl.innerHTML = doors
       .map((door, idx) => {
-        const selected = this.selection?.type === 'segment' && this.selection.id === door.id;
+        const selected = this.selection.segmentIds.includes(door.id);
         return `
-          <div class="list-item ${selected ? 'selected' : ''}" data-select-seg="${escapeAttr(door.id)}">
-            <div class="list-item-main">
-              <div class="list-item-title">${escapeHtml(door.label || `Porta ${idx + 1}`)}</div>
-              <div class="list-item-sub">${door.open ? 'Disattiva · Luce passante' : 'Attiva · Blocca luce'}</div>
-            </div>
-            <button type="button" class="pill ${door.open ? 'pill-open' : 'pill-closed'}" data-toggle-door="${escapeAttr(door.id)}">
-              ${door.open ? 'Aperta' : 'Chiusa'}
+          <div class="list-row ${selected ? 'selected' : ''}" data-select-seg="${escapeAttr(door.id)}">
+            <span class="list-name">${escapeHtml(door.label || `Door ${idx + 1}`)}</span>
+            <button type="button" class="state-pill ${door.open ? 'pill-open' : 'pill-closed'}" data-toggle-door="${escapeAttr(door.id)}">
+              ${door.open ? 'Open' : 'Closed'}
             </button>
           </div>
         `;
@@ -1357,9 +1938,11 @@ export class EditorApp {
       .join('');
 
     this.doorsListEl.querySelectorAll<HTMLElement>('[data-select-seg]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const id = el.dataset.selectSeg!;
-        this.selection = { type: 'segment', id };
+      el.addEventListener('click', (e) => {
+        const item: SelectionItem = { type: 'segment', id: el.dataset.selectSeg! };
+        this.selection = (e as MouseEvent).shiftKey
+          ? toggleItemInSelection(this.selection, item)
+          : singleSelection(item);
         this.renderSidebar(this.store.getScene());
         this.renderOverlayOnly();
       });
@@ -1368,32 +1951,27 @@ export class EditorApp {
     this.doorsListEl.querySelectorAll<HTMLButtonElement>('[data-toggle-door]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const id = btn.dataset.toggleDoor!;
-        this.store.toggleDoor(id);
+        this.store.toggleDoor(btn.dataset.toggleDoor!);
       });
     });
   }
 
   private renderLightsList(scene: SceneData): void {
-    const countEl = this.root.querySelector('#lights-count');
-    if (countEl) countEl.textContent = String(scene.lights.length);
+    this.lightsCountEl.textContent = String(scene.lights.length);
 
     if (scene.lights.length === 0) {
-      this.lightsListEl.innerHTML = `<div class="inspector-empty">Nessuna fonte di luce. Usa lo strumento Luce (4).</div>`;
+      this.lightsListEl.innerHTML = '';
       return;
     }
 
     this.lightsListEl.innerHTML = scene.lights
       .map((light, idx) => {
-        const selected = this.selection?.type === 'light' && this.selection.id === light.id;
+        const selected = this.selection.lightIds.includes(light.id);
         return `
-          <div class="list-item ${selected ? 'selected' : ''}" data-select-light="${escapeAttr(light.id)}">
-            <div class="list-item-main">
-              <div class="list-item-title">${escapeHtml(light.label || `Luce ${idx + 1}`)}</div>
-              <div class="list-item-sub">R: ${Math.round(light.radius)}px · ${light.gradient ? 'Gradiente' : 'Bordo netto'}</div>
-            </div>
-            <button type="button" class="pill ${light.enabled ? 'pill-on' : 'pill-off'}" data-toggle-light="${escapeAttr(light.id)}">
-              ${light.enabled ? 'ON' : 'OFF'}
+          <div class="list-row ${selected ? 'selected' : ''}" data-select-light="${escapeAttr(light.id)}">
+            <span class="list-name">${escapeHtml(light.label || `Light ${idx + 1}`)}</span>
+            <button type="button" class="state-pill ${light.enabled ? 'pill-on' : 'pill-off'}" data-toggle-light="${escapeAttr(light.id)}">
+              ${light.enabled ? 'On' : 'Off'}
             </button>
           </div>
         `;
@@ -1401,9 +1979,11 @@ export class EditorApp {
       .join('');
 
     this.lightsListEl.querySelectorAll<HTMLElement>('[data-select-light]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const id = el.dataset.selectLight!;
-        this.selection = { type: 'light', id };
+      el.addEventListener('click', (e) => {
+        const item: SelectionItem = { type: 'light', id: el.dataset.selectLight! };
+        this.selection = (e as MouseEvent).shiftKey
+          ? toggleItemInSelection(this.selection, item)
+          : singleSelection(item);
         this.renderSidebar(this.store.getScene());
         this.renderOverlayOnly();
       });
@@ -1414,54 +1994,130 @@ export class EditorApp {
         e.stopPropagation();
         const id = btn.dataset.toggleLight!;
         const target = this.store.getScene().lights.find((l) => l.id === id);
-        if (target) {
-          this.store.updateLight(id, { enabled: !target.enabled });
-        }
+        if (target) this.store.updateLight(id, { enabled: !target.enabled });
       });
     });
   }
 
-  private async loadDemoProject(): Promise<void> {
+  // ==================== PERSISTENCE & FILE I/O ====================
+
+  private async hydrateOrLoadDemo(): Promise<void> {
+    this.isHydrating = true;
+    try {
+      const cached = await this.storage.load();
+      if (cached && (cached.scene.images.length > 0 || cached.scene.segments.length > 0 || cached.scene.lights.length > 0)) {
+        this.clearImageBlobs();
+        for (const item of cached.imageBlobs) {
+          this.registerImageBlob(item.id, item.blob);
+        }
+        this.selection = emptySelection();
+        this.store.loadScene(cached.scene, { resetHistory: true, markClean: true });
+        this.fitToViewport();
+        this.sync.sendFullState(
+          this.store.getScene(),
+          this.getImagePayloads(),
+          this.getDisplaySyncSettings()
+        );
+        this.isHydrating = false;
+        return;
+      }
+    } catch {
+      // Fall back to demo cleanly if IndexedDB is blocked
+    }
+
+    this.isHydrating = false;
+    await this.loadDemoProject(false);
+  }
+
+  private async loadDemoProject(saveToCache: boolean): Promise<void> {
     try {
       const gifBlob = generateDemoAnimatedGifBlob();
-      const loaded = await loadImageBlobMetadata(gifBlob, 'dungeon-demo.gif');
-      this.applyLoadedImage(loaded.blob, loaded.objectUrl);
+      this.clearImageBlobs();
+      this.registerImageBlob(DEMO_IMAGE_ID, gifBlob);
       this.saveFileHandle = null;
-      this.selection = null;
+      this.selection = emptySelection();
       this.chainStart = null;
-      const demoScene = createDemoScene();
-      this.store.loadScene(demoScene, { resetHistory: true, markClean: true });
+      this.store.loadScene(createDemoScene(), { resetHistory: true, markClean: true });
       this.fitToViewport();
       this.sync.sendFullState(
         this.store.getScene(),
-        this.currentImageBlob,
+        this.getImagePayloads(),
         this.getDisplaySyncSettings()
       );
-      this.showToast('Mappa demo GIF caricata (acqua animata)');
+      if (saveToCache) {
+        this.scheduleCacheSave();
+        this.showToast('Demo loaded');
+      }
     } catch (err) {
-      this.showToast(
-        err instanceof Error ? err.message : 'Errore nel caricamento della demo.',
-        true
-      );
+      this.showToast(err instanceof Error ? err.message : 'Failed to load demo.', true);
     }
   }
 
-  private async handleLoadImageFile(file: File): Promise<void> {
+  private async handleResetCache(): Promise<void> {
+    this.autosaver.cancel();
     try {
-      const loaded = await loadImageBlobMetadata(file, file.name);
-      this.applyLoadedImage(loaded.blob, loaded.objectUrl);
-      this.store.setImageMetadata(loaded.name, loaded.width, loaded.height);
-      this.fitToViewport();
-      this.sync.sendFullState(
-        this.store.getScene(),
-        this.currentImageBlob,
-        this.getDisplaySyncSettings()
-      );
-      this.showToast(`Immagine caricata: ${file.name} (${loaded.width}×${loaded.height})`);
-    } catch (err) {
+      await this.storage.clear();
+    } catch {
+      // Ignore storage error
+    }
+    await this.loadDemoProject(false);
+    this.showToast('Cache cleared');
+  }
+
+  private async handleAddImageFiles(files: File[], dropWorld?: Point): Promise<void> {
+    const addedIds: string[] = [];
+    const sceneBefore = this.store.getScene();
+    const hadImages = sceneBefore.images.length > 0;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const loaded = await loadImageBlobMetadata(file, file.name);
+        // Place neatly next to existing content or centered on drop coordinates
+        let x = 0;
+        let y = 0;
+        if (dropWorld) {
+          x = Math.round(dropWorld.x - loaded.width / 2 + i * 32);
+          y = Math.round(dropWorld.y - loaded.height / 2 + i * 32);
+        } else if (hadImages || i > 0) {
+          const bounds = computeSceneContentBounds(this.store.getScene());
+          x = Math.round(bounds.x + bounds.width + 24);
+          y = Math.round(bounds.y);
+        }
+
+        const item = this.store.addImage({
+          name: loaded.name,
+          x,
+          y,
+          width: loaded.width,
+          height: loaded.height,
+          naturalWidth: loaded.width,
+          naturalHeight: loaded.height,
+        });
+
+        this.imageBlobs.set(item.id, loaded.blob);
+        this.imageUrls.set(item.id, loaded.objectUrl);
+        addedIds.push(item.id);
+      } catch (err) {
+        this.showToast(
+          err instanceof Error ? err.message : `Failed to open ${file.name}.`,
+          true
+        );
+      }
+    }
+
+    if (addedIds.length > 0) {
+      this.selection = { lightIds: [], segmentIds: [], imageIds: addedIds };
+      this.syncImageDom(this.store.getScene());
+      this.renderCanvas();
+      this.renderSidebar(this.store.getScene());
+      if (!hadImages) {
+        this.fitToViewport();
+      }
+      this.sync.sendImagesUpdate(this.store.getScene(), this.getImagePayloads());
+      this.scheduleCacheSave();
       this.showToast(
-        err instanceof Error ? err.message : 'Impossibile aprire l\'immagine.',
-        true
+        addedIds.length === 1 ? `Added ${files[0].name}` : `Added ${addedIds.length} images`
       );
     }
   }
@@ -1469,31 +2125,32 @@ export class EditorApp {
   private async handleLoadJsonFile(file: File): Promise<void> {
     try {
       const parsed = await openSceneFromFile(file);
-      // Keep current loaded image dimensions if an image is already loaded and matches/overrides
       const current = this.store.getScene();
-      const merged: SceneData = this.currentImageBlob
-        ? {
-            ...parsed,
-            imageName: current.imageName ?? parsed.imageName,
-            imageWidth: current.imageWidth,
-            imageHeight: current.imageHeight,
-          }
-        : parsed;
 
-      this.selection = null;
+      // Preserve currently loaded images if the imported JSON is v1 (images: [])
+      const merged: SceneData =
+        parsed.images.length === 0 && current.images.length > 0
+          ? {
+              ...parsed,
+              images: current.images,
+              imageName: current.imageName,
+              imageWidth: current.imageWidth,
+              imageHeight: current.imageHeight,
+            }
+          : parsed;
+
+      this.selection = emptySelection();
       this.chainStart = null;
       this.store.loadScene(merged, { resetHistory: false, markClean: true });
       this.sync.sendFullState(
         this.store.getScene(),
-        this.currentImageBlob,
+        this.getImagePayloads(),
         this.getDisplaySyncSettings()
       );
-      this.showToast(`File associato caricato: ${file.name}`);
+      this.showToast(`Loaded ${file.name}`);
     } catch (err) {
       const msg =
-        err instanceof SceneSerializationError
-          ? err.message
-          : 'Impossibile leggere il file JSON.';
+        err instanceof SceneSerializationError ? err.message : 'Failed to read JSON file.';
       this.showToast(msg, true);
     }
   }
@@ -1505,28 +2162,29 @@ export class EditorApp {
         this.saveFileHandle,
         forceSaveAs
       );
-      if (result.handle) {
-        this.saveFileHandle = result.handle;
-      }
+      if (result.handle) this.saveFileHandle = result.handle;
       this.store.markSaved();
-      this.showToast(`Salvato: ${result.filename}`);
+      void this.autosaver.flush();
+      this.showToast(`Saved ${result.filename}`);
     } catch (err) {
-      // User cancelled native file dialog -> ignore silently
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      this.showToast(
-        err instanceof Error ? err.message : 'Errore durante il salvataggio.',
-        true
-      );
+      this.showToast(err instanceof Error ? err.message : 'Save failed.', true);
     }
   }
 
-  private applyLoadedImage(blob: Blob, objectUrl: string): void {
-    if (this.currentImageUrl) {
-      URL.revokeObjectURL(this.currentImageUrl);
+  private registerImageBlob(id: string, blob: Blob): void {
+    const prev = this.imageUrls.get(id);
+    if (prev) URL.revokeObjectURL(prev);
+    this.imageBlobs.set(id, blob);
+    this.imageUrls.set(id, URL.createObjectURL(blob));
+  }
+
+  private clearImageBlobs(): void {
+    for (const url of this.imageUrls.values()) {
+      URL.revokeObjectURL(url);
     }
-    this.currentImageBlob = blob;
-    this.currentImageUrl = objectUrl;
-    this.mapImg.src = objectUrl;
+    this.imageUrls.clear();
+    this.imageBlobs.clear();
   }
 
   private openDisplayWindow(): void {
@@ -1534,7 +2192,7 @@ export class EditorApp {
       this.displayWindowRef.focus();
       this.sync.sendFullState(
         this.store.getScene(),
-        this.currentImageBlob,
+        this.getImagePayloads(),
         this.getDisplaySyncSettings()
       );
       return;
@@ -1550,15 +2208,11 @@ export class EditorApp {
     );
 
     if (!popup) {
-      this.showToast(
-        'Popup bloccato dal browser: consenti i popup per questa pagina per aprire Schermo B.',
-        true
-      );
+      this.showToast('Popup blocked — allow popups for Display window.', true);
       return;
     }
 
     this.displayWindowRef = popup;
-    this.showToast('Schermo B aperto: trascinalo sul secondo monitor e premi F11!');
   }
 
   private zoomBy(factor: number, clientX?: number, clientY?: number): void {
@@ -1578,21 +2232,29 @@ export class EditorApp {
 
   private fitToViewport(): void {
     const rect = this.canvasViewport.getBoundingClientRect();
-    const scene = this.store.getScene();
+    const bounds = computeSceneContentBounds(this.store.getScene());
     if (rect.width <= 0 || rect.height <= 0) return;
-    const pad = 40;
-    const scaleX = (rect.width - pad) / Math.max(1, scene.imageWidth);
-    const scaleY = (rect.height - pad) / Math.max(1, scene.imageHeight);
-    this.viewport.zoom = Math.max(0.15, Math.min(2, Math.min(scaleX, scaleY)));
-    this.viewport.panX = 0;
-    this.viewport.panY = 0;
+    const rightReserve = this.inspectorOpen ? 248 : 24;
+    const availW = Math.max(200, rect.width - rightReserve - 36);
+    const availH = Math.max(200, rect.height - 110);
+    const scaleX = availW / Math.max(1, bounds.width);
+    const scaleY = availH / Math.max(1, bounds.height);
+    const zoom = Math.max(0.15, Math.min(2, Math.min(scaleX, scaleY)));
+    const cx = bounds.x + bounds.width / 2;
+    const cy = bounds.y + bounds.height / 2;
+    const visualShiftX = this.inspectorOpen ? -110 : 0;
+
+    this.viewport.zoom = zoom;
+    this.viewport.panX = visualShiftX - cx * zoom;
+    this.viewport.panY = 6 - cy * zoom;
     this.applyTransform();
     this.renderOverlayOnly();
   }
 
   private applyTransform(): void {
-    this.stageLayer.style.transform = `translate(-50%, -50%) translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
+    this.worldStage.style.transform = `translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
     this.zoomValEl.textContent = `${Math.round(this.viewport.zoom * 100)}%`;
+    this.renderLightingOnly();
 
     if (this.syncViewportToDisplay) {
       this.sync.sendViewportUpdate(this.getDisplaySyncSettings());
@@ -1603,12 +2265,10 @@ export class EditorApp {
     this.toastEl.textContent = message;
     this.toastEl.classList.toggle('error', isError);
     this.toastEl.classList.add('show');
-    if (this.toastTimer !== null) {
-      window.clearTimeout(this.toastTimer);
-    }
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('show');
-    }, 2800);
+    }, 2200);
   }
 }
 

@@ -1,5 +1,14 @@
+import { computeSceneImageBounds } from './geometry';
 import { createEmptyScene } from './serialization';
-import type { LightSource, Point, SceneData, Segment, SegmentKind } from './types';
+import type {
+  LightSource,
+  MapImageItem,
+  MultiSelection,
+  Point,
+  SceneData,
+  Segment,
+  SegmentKind,
+} from './types';
 
 type StoreListener = (scene: SceneData, meta: { dirty: boolean }) => void;
 
@@ -14,8 +23,25 @@ export function nextId(prefix: string): string {
 function cloneScene(scene: SceneData): SceneData {
   return {
     ...scene,
+    images: scene.images.map((img) => ({ ...img })),
     segments: scene.segments.map((s) => ({ ...s })),
     lights: scene.lights.map((l) => ({ ...l })),
+  };
+}
+
+function syncDerivedDimensions(scene: SceneData): SceneData {
+  if (scene.images.length === 0) {
+    return { ...scene, imageName: null };
+  }
+  const bounds = computeSceneImageBounds(scene);
+  return {
+    ...scene,
+    imageName:
+      scene.images.length === 1
+        ? scene.images[0].name
+        : `${scene.images[0].name} (+${scene.images.length - 1})`,
+    imageWidth: Math.round(bounds.width),
+    imageHeight: Math.round(bounds.height),
   };
 }
 
@@ -86,7 +112,7 @@ export class SceneStore {
     } else {
       this.pushUndoSnapshot();
     }
-    this.scene = cloneScene(next);
+    this.scene = syncDerivedDimensions(cloneScene(next));
     this.dirty = options.markClean ? false : true;
     this.emit();
   }
@@ -100,6 +126,106 @@ export class SceneStore {
     };
     this.emit();
   }
+
+  // ==================== COLLAGE IMAGES ====================
+
+  addImage(
+    item: Omit<MapImageItem, 'id' | 'opacity' | 'locked'> & {
+      id?: string;
+      opacity?: number;
+      locked?: boolean;
+    },
+    options: { recordHistory?: boolean } = { recordHistory: true }
+  ): MapImageItem {
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+    const created: MapImageItem = {
+      id: item.id ?? nextId('img'),
+      name: item.name,
+      x: item.x,
+      y: item.y,
+      width: Math.max(24, item.width),
+      height: Math.max(24, item.height),
+      naturalWidth: Math.max(1, item.naturalWidth),
+      naturalHeight: Math.max(1, item.naturalHeight),
+      opacity: Math.max(0.05, Math.min(1, item.opacity ?? 1)),
+      locked: Boolean(item.locked ?? false),
+    };
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
+      version: 2,
+      images: [...this.scene.images, created],
+    });
+    this.dirty = true;
+    this.emit();
+    return created;
+  }
+
+  updateImage(
+    id: string,
+    patch: Partial<Omit<MapImageItem, 'id'>>,
+    options: { recordHistory?: boolean } = { recordHistory: true }
+  ): MapImageItem | null {
+    const idx = this.scene.images.findIndex((i) => i.id === id);
+    if (idx === -1) return null;
+
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+
+    const cur = this.scene.images[idx];
+    const updated: MapImageItem = {
+      ...cur,
+      ...patch,
+      width: patch.width !== undefined ? Math.max(24, patch.width) : cur.width,
+      height: patch.height !== undefined ? Math.max(24, patch.height) : cur.height,
+      opacity:
+        patch.opacity !== undefined
+          ? Math.max(0.05, Math.min(1, patch.opacity))
+          : cur.opacity,
+    };
+
+    const nextImages = this.scene.images.slice();
+    nextImages[idx] = updated;
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
+      images: nextImages,
+    });
+    this.dirty = true;
+    this.emit();
+    return updated;
+  }
+
+  reorderImage(id: string, direction: 'forward' | 'backward'): boolean {
+    const idx = this.scene.images.findIndex((i) => i.id === id);
+    if (idx === -1) return false;
+    const targetIdx = direction === 'forward' ? idx + 1 : idx - 1;
+    if (targetIdx < 0 || targetIdx >= this.scene.images.length) return false;
+
+    this.pushUndoSnapshot();
+    const nextImages = this.scene.images.slice();
+    const [moved] = nextImages.splice(idx, 1);
+    nextImages.splice(targetIdx, 0, moved);
+    this.scene = { ...this.scene, images: nextImages };
+    this.dirty = true;
+    this.emit();
+    return true;
+  }
+
+  removeImage(id: string): boolean {
+    if (!this.scene.images.some((i) => i.id === id)) return false;
+    this.pushUndoSnapshot();
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
+      images: this.scene.images.filter((i) => i.id !== id),
+    });
+    this.dirty = true;
+    this.emit();
+    return true;
+  }
+
+  // ==================== SEGMENTS (WALLS & DOORS) ====================
 
   addSegment(
     p1: Point,
@@ -121,7 +247,7 @@ export class SceneStore {
       ...(options.label
         ? { label: options.label }
         : kind === 'door'
-          ? { label: `Porta ${doorCount}` }
+          ? { label: `Door ${doorCount}` }
           : {}),
     };
     this.scene = {
@@ -180,6 +306,8 @@ export class SceneStore {
     return true;
   }
 
+  // ==================== LIGHTS ====================
+
   addLight(
     pos: Point,
     options: Partial<Omit<LightSource, 'id' | 'x' | 'y'>> = {}
@@ -194,7 +322,7 @@ export class SceneStore {
       gradient: options.gradient ?? true,
       enabled: options.enabled ?? true,
       intensity: options.intensity ?? 1,
-      label: options.label ?? `Luce ${index}`,
+      label: options.label ?? `Light ${index}`,
     };
     this.scene = {
       ...this.scene,
@@ -246,7 +374,7 @@ export class SceneStore {
         gradient: source.gradient,
         enabled: source.enabled,
         intensity: source.intensity,
-        label: source.label ? `${source.label} (copia)` : undefined,
+        label: source.label ? `${source.label} Copy` : undefined,
       }
     );
   }
@@ -263,13 +391,115 @@ export class SceneStore {
     return true;
   }
 
-  clearAll(): void {
+  // ==================== BULK / MULTI-SELECTION ACTIONS ====================
+
+  /**
+   * Moves all selected lights, segments, and unlocked images by `(dx, dy)` in a single atomic update.
+   */
+  moveSelection(
+    selection: MultiSelection,
+    dx: number,
+    dy: number,
+    options: { recordHistory?: boolean } = { recordHistory: true }
+  ): boolean {
+    const lightSet = new Set(selection.lightIds);
+    const segSet = new Set(selection.segmentIds);
+    const imgSet = new Set(selection.imageIds);
+
+    if (lightSet.size === 0 && segSet.size === 0 && imgSet.size === 0) return false;
+    if (dx === 0 && dy === 0) return false;
+
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+
+    const nextLights = this.scene.lights.map((l) =>
+      lightSet.has(l.id) ? { ...l, x: l.x + dx, y: l.y + dy } : l
+    );
+    const nextSegments = this.scene.segments.map((s) =>
+      segSet.has(s.id)
+        ? { ...s, x1: s.x1 + dx, y1: s.y1 + dy, x2: s.x2 + dx, y2: s.y2 + dy }
+        : s
+    );
+    const nextImages = this.scene.images.map((img) =>
+      imgSet.has(img.id) && !img.locked ? { ...img, x: img.x + dx, y: img.y + dy } : img
+    );
+
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
+      lights: nextLights,
+      segments: nextSegments,
+      images: nextImages,
+    });
+    this.dirty = true;
+    this.emit();
+    return true;
+  }
+
+  /**
+   * Deletes all selected lights, segments, and images in a single Undo step.
+   */
+  removeSelection(selection: MultiSelection): number {
+    const lightSet = new Set(selection.lightIds);
+    const segSet = new Set(selection.segmentIds);
+    const imgSet = new Set(selection.imageIds);
+
+    const before =
+      this.scene.lights.length + this.scene.segments.length + this.scene.images.length;
+    const nextLights = this.scene.lights.filter((l) => !lightSet.has(l.id));
+    const nextSegments = this.scene.segments.filter((s) => !segSet.has(s.id));
+    const nextImages = this.scene.images.filter((img) => !imgSet.has(img.id));
+    const after = nextLights.length + nextSegments.length + nextImages.length;
+
+    const removed = before - after;
+    if (removed === 0) return 0;
+
+    this.pushUndoSnapshot();
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
+      lights: nextLights,
+      segments: nextSegments,
+      images: nextImages,
+    });
+    this.dirty = true;
+    this.emit();
+    return removed;
+  }
+
+  setLightsPatchBulk(lightIds: readonly string[], patch: Partial<Pick<LightSource, 'enabled' | 'gradient'>>): void {
+    const idSet = new Set(lightIds);
+    if (idSet.size === 0) return;
     this.pushUndoSnapshot();
     this.scene = {
       ...this.scene,
+      lights: this.scene.lights.map((l) => (idSet.has(l.id) ? { ...l, ...patch } : l)),
+    };
+    this.dirty = true;
+    this.emit();
+  }
+
+  setDoorsStateBulk(segmentIds: readonly string[], open: boolean): void {
+    const idSet = new Set(segmentIds);
+    if (idSet.size === 0) return;
+    this.pushUndoSnapshot();
+    this.scene = {
+      ...this.scene,
+      segments: this.scene.segments.map((s) =>
+        idSet.has(s.id) && s.kind === 'door' ? { ...s, open } : s
+      ),
+    };
+    this.dirty = true;
+    this.emit();
+  }
+
+  clearAll(options: { includeImages?: boolean } = {}): void {
+    this.pushUndoSnapshot();
+    this.scene = syncDerivedDimensions({
+      ...this.scene,
       segments: [],
       lights: [],
-    };
+      images: options.includeImages ? [] : this.scene.images,
+    });
     this.dirty = true;
     this.emit();
   }

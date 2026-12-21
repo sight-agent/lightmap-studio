@@ -3,6 +3,13 @@ export interface Point {
   y: number;
 }
 
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export type SegmentKind = 'wall' | 'door';
 
 export interface Segment {
@@ -21,29 +28,46 @@ export interface LightSource {
   id: string;
   x: number;
   y: number;
-  /** Illuminated radius in source-image pixels */
+  /** Illuminated radius in world pixels */
   radius: number;
   /** If true, smooth radial gradient fade; if false, hard crisp edge at radius */
   gradient: boolean;
   /** Whether the light source is currently turned on */
   enabled: boolean;
-  /** Optional intensity 0.1..1.0 (default 1.0) */
+  /** Intensity 0.1..1.0 (default 1.0) */
   intensity: number;
   /** Optional display label */
   label?: string;
 }
 
+export interface MapImageItem {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  naturalWidth: number;
+  naturalHeight: number;
+  opacity: number;
+  locked: boolean;
+}
+
 export interface SceneData {
-  version: 1;
+  version: 1 | 2;
+  /** Legacy/primary display label */
   imageName: string | null;
+  /** Legacy fallback dimensions when images[] is empty */
   imageWidth: number;
   imageHeight: number;
+  /** Ordered collage layers (index 0 = bottom, last = top) */
+  images: MapImageItem[];
   segments: Segment[];
   lights: LightSource[];
 }
 
 export interface ViewportTransform {
-  /** Pan offset in screen pixels (relative to centered canvas) */
+  /** Pan offset in screen pixels (relative to viewport center) */
   panX: number;
   panY: number;
   /** Scale factor (1 = 100%) */
@@ -52,14 +76,27 @@ export interface ViewportTransform {
 
 export type EditorTool = 'select' | 'wall' | 'door' | 'light';
 
-export type SelectionTarget =
+export type SelectionItem =
   | { type: 'light'; id: string }
   | { type: 'segment'; id: string }
-  | null;
+  | { type: 'image'; id: string };
+
+export interface MultiSelection {
+  lightIds: string[];
+  segmentIds: string[];
+  imageIds: string[];
+}
+
+export type ResizeCorner = 'nw' | 'ne' | 'se' | 'sw';
 
 export interface DisplaySyncSettings {
   syncViewport: boolean;
   viewport: ViewportTransform | null;
+}
+
+export interface SyncImagePayload {
+  id: string;
+  blob: Blob;
 }
 
 export type SyncMessage =
@@ -69,13 +106,17 @@ export type SyncMessage =
   | {
       type: 'FULL_STATE';
       scene: SceneData;
-      imageBlob: Blob | null;
-      imageMime: string | null;
+      imageBlobs: SyncImagePayload[];
       displaySync: DisplaySyncSettings;
     }
   | {
       type: 'SCENE_UPDATE';
       scene: SceneData;
+    }
+  | {
+      type: 'IMAGES_UPDATE';
+      scene: SceneData;
+      imageBlobs: SyncImagePayload[];
     }
   | {
       type: 'VIEWPORT_UPDATE';

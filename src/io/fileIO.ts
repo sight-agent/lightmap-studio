@@ -62,7 +62,7 @@ export function measureImageUrl(url: string): Promise<{ width: number; height: n
       });
     };
     img.onerror = () => {
-      reject(new Error('Impossibile decodificare l\'immagine selezionata.'));
+      reject(new Error('Unable to decode image.'));
     };
     img.src = url;
   });

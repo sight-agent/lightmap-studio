@@ -1,12 +1,19 @@
+import { computeSceneImageBounds } from '../core/geometry';
 import { createEmptyScene } from '../core/serialization';
-import type { DisplaySyncSettings, SceneData, SyncMessage, ViewportTransform } from '../core/types';
+import type {
+  DisplaySyncSettings,
+  SceneData,
+  SyncImagePayload,
+  SyncMessage,
+  ViewportTransform,
+} from '../core/types';
 import { LightingRenderer } from '../render/lightingRenderer';
 import { WindowSyncChannel } from '../sync/windowSync';
+import { ICONS } from './icons';
 
 /**
- * Window B (Display / Player Screen):
- * Shows ONLY the loaded image/GIF and the real-time darkness/light visibility mask (100% opaque
- * darkness outside illuminated regions, with zero editor chrome).
+ * Window B (Display):
+ * Pure real-time illuminated output supporting arbitrary multi-image/GIF collages.
  */
 export class DisplayApp {
   private root: HTMLElement;
@@ -14,19 +21,19 @@ export class DisplayApp {
   private renderer: LightingRenderer;
 
   private scene: SceneData = createEmptyScene();
-  private imageObjectUrl: string | null = null;
+  private imageUrls = new Map<string, string>();
   private hasReceivedState = false;
 
   private viewport: ViewportTransform = { panX: 0, panY: 0, zoom: 1 };
   private syncSettings: DisplaySyncSettings = { syncViewport: false, viewport: null };
 
   private stageContainer!: HTMLDivElement;
-  private stageLayer!: HTMLDivElement;
-  private mapImg!: HTMLImageElement;
+  private worldStage!: HTMLDivElement;
+  private imagesLayer!: HTMLDivElement;
   private lightCanvas!: HTMLCanvasElement;
   private emptyBanner!: HTMLDivElement;
   private controlsBar!: HTMLDivElement;
-  private zoomLabel!: HTMLSpanElement;
+  private zoomLabel!: HTMLButtonElement;
 
   private isPanning = false;
   private panStartX = 0;
@@ -44,46 +51,44 @@ export class DisplayApp {
   }
 
   mount(): void {
-    document.title = 'LightMap — Schermo B (Giocatori)';
+    document.title = 'LightMap — Display';
     document.body.classList.add('mode-display');
 
     this.root.innerHTML = `
       <div class="display-root" data-testid="display-root">
         <div class="display-stage-viewport" id="display-viewport">
-          <div class="stage-layer" id="display-stage-layer" style="display: none;">
-            <img id="display-map-img" class="map-image" alt="Mappa illuminata" draggable="false" />
-            <canvas id="display-lighting-canvas" class="lighting-canvas"></canvas>
+          <div class="world-stage" id="display-world-stage" style="display: none;">
+            <div class="images-layer" id="display-images-layer"></div>
           </div>
+          <canvas id="display-lighting-canvas" class="lighting-canvas" style="display: none;"></canvas>
           <div class="display-empty" id="display-empty">
             <div class="display-empty-card">
               <div class="pulse-dot"></div>
-              <h2>Schermo B pronto</h2>
-              <p>In attesa della mappa dalla Finestra A.<br/>Trascina questa finestra sul secondo schermo e premi <strong>F11</strong> o il pulsante <strong>Schermo intero</strong>.</p>
+              <span>Waiting for editor…</span>
             </div>
           </div>
         </div>
         <div class="display-hud" id="display-hud">
-          <button type="button" class="hud-btn" id="btn-disp-zoom-out" title="Riduci zoom">−</button>
-          <span class="hud-zoom" id="disp-zoom-label">100%</span>
-          <button type="button" class="hud-btn" id="btn-disp-zoom-in" title="Aumenta zoom">+</button>
-          <button type="button" class="hud-btn" id="btn-disp-fit" title="Adatta allo schermo (0)">Adatta</button>
-          <button type="button" class="hud-btn hud-btn-primary" id="btn-disp-fullscreen" title="Schermo intero (F)">Schermo intero</button>
+          <button type="button" class="icon-btn compact" id="btn-disp-zoom-out" title="Zoom out (-)">${ICONS.minus}</button>
+          <button type="button" class="icon-btn compact zoom-btn-text" id="btn-disp-fit" title="Fit (0)">100%</button>
+          <button type="button" class="icon-btn compact" id="btn-disp-zoom-in" title="Zoom in (+)">${ICONS.plus}</button>
+          <div class="hud-sep"></div>
+          <button type="button" class="icon-btn compact" id="btn-disp-fullscreen" title="Fullscreen (F)">${ICONS.maximize}</button>
         </div>
       </div>
     `;
 
     this.stageContainer = this.root.querySelector('#display-viewport') as HTMLDivElement;
-    this.stageLayer = this.root.querySelector('#display-stage-layer') as HTMLDivElement;
-    this.mapImg = this.root.querySelector('#display-map-img') as HTMLImageElement;
+    this.worldStage = this.root.querySelector('#display-world-stage') as HTMLDivElement;
+    this.imagesLayer = this.root.querySelector('#display-images-layer') as HTMLDivElement;
     this.lightCanvas = this.root.querySelector('#display-lighting-canvas') as HTMLCanvasElement;
     this.emptyBanner = this.root.querySelector('#display-empty') as HTMLDivElement;
     this.controlsBar = this.root.querySelector('#display-hud') as HTMLDivElement;
-    this.zoomLabel = this.root.querySelector('#disp-zoom-label') as HTMLSpanElement;
+    this.zoomLabel = this.root.querySelector('#btn-disp-fit') as HTMLButtonElement;
 
     this.bindEvents();
     this.bindSync();
 
-    // Ask Window A for initial state repeatedly until first state arrives
     this.sync.send({ type: 'DISPLAY_READY' });
     this.readyIntervalId = window.setInterval(() => {
       if (!this.hasReceivedState) {
@@ -103,19 +108,12 @@ export class DisplayApp {
           this.hasReceivedState = true;
           this.scene = msg.scene;
           this.syncSettings = msg.displaySync;
+          this.replaceImageBlobs(msg.imageBlobs);
 
-          if (msg.imageBlob) {
-            this.setImageBlob(msg.imageBlob);
-          } else {
-            this.clearImage();
-          }
-
-          if (this.scene.imageWidth > 0 && this.scene.imageHeight > 0) {
-            this.stageLayer.style.width = `${this.scene.imageWidth}px`;
-            this.stageLayer.style.height = `${this.scene.imageHeight}px`;
-            this.stageLayer.style.display = 'block';
-            this.emptyBanner.style.display = 'none';
-          }
+          this.worldStage.style.display = 'block';
+          this.lightCanvas.style.display = 'block';
+          this.emptyBanner.style.display = 'none';
+          this.syncImageDom();
 
           if (msg.displaySync.syncViewport && msg.displaySync.viewport) {
             this.viewport = { ...msg.displaySync.viewport };
@@ -129,18 +127,17 @@ export class DisplayApp {
           break;
         }
 
-        case 'SCENE_UPDATE': {
-          const dimsChanged =
-            this.scene.imageWidth !== msg.scene.imageWidth ||
-            this.scene.imageHeight !== msg.scene.imageHeight;
+        case 'IMAGES_UPDATE': {
           this.scene = msg.scene;
-          if (dimsChanged) {
-            this.stageLayer.style.width = `${this.scene.imageWidth}px`;
-            this.stageLayer.style.height = `${this.scene.imageHeight}px`;
-            if (!this.syncSettings.syncViewport) {
-              this.fitToScreen();
-            }
-          }
+          this.replaceImageBlobs(msg.imageBlobs);
+          this.syncImageDom();
+          this.render();
+          break;
+        }
+
+        case 'SCENE_UPDATE': {
+          this.scene = msg.scene;
+          this.syncImageDom();
           this.render();
           break;
         }
@@ -161,45 +158,99 @@ export class DisplayApp {
     });
   }
 
-  private setImageBlob(blob: Blob): void {
-    if (this.imageObjectUrl) {
-      URL.revokeObjectURL(this.imageObjectUrl);
+  private replaceImageBlobs(payloads: SyncImagePayload[]): void {
+    const incomingIds = new Set(payloads.map((p) => p.id));
+
+    // Revoke URLs no longer present
+    for (const [id, url] of this.imageUrls.entries()) {
+      if (!incomingIds.has(id)) {
+        URL.revokeObjectURL(url);
+        this.imageUrls.delete(id);
+      }
     }
-    this.imageObjectUrl = URL.createObjectURL(blob);
-    this.mapImg.src = this.imageObjectUrl;
-    this.mapImg.style.display = 'block';
+
+    // Create URLs for new blobs (keep existing ones so animated GIFs don't reset!)
+    for (const item of payloads) {
+      if (!this.imageUrls.has(item.id)) {
+        this.imageUrls.set(item.id, URL.createObjectURL(item.blob));
+      }
+    }
   }
 
-  private clearImage(): void {
-    if (this.imageObjectUrl) {
-      URL.revokeObjectURL(this.imageObjectUrl);
-      this.imageObjectUrl = null;
+  private clearAllImages(): void {
+    for (const url of this.imageUrls.values()) {
+      URL.revokeObjectURL(url);
     }
-    this.mapImg.removeAttribute('src');
-    this.mapImg.style.display = 'none';
+    this.imageUrls.clear();
+    this.imagesLayer.innerHTML = '';
+  }
+
+  /**
+   * Reconciles `<img>` nodes inside `#display-images-layer` without destroying existing GIF nodes
+   * so animated GIFs keep playing smoothly while being moved or resized.
+   */
+  private syncImageDom(): void {
+    const existing = new Map<string, HTMLImageElement>();
+    this.imagesLayer.querySelectorAll<HTMLImageElement>('img[data-img-id]').forEach((el) => {
+      existing.set(el.dataset.imgId!, el);
+    });
+
+    const activeIds = new Set<string>();
+    this.scene.images.forEach((item, index) => {
+      const url = this.imageUrls.get(item.id);
+      if (!url) return;
+      activeIds.add(item.id);
+
+      let el = existing.get(item.id);
+      if (!el) {
+        el = document.createElement('img');
+        el.className = 'collage-image';
+        el.dataset.imgId = item.id;
+        el.alt = '';
+        el.draggable = false;
+        el.src = url;
+        this.imagesLayer.appendChild(el);
+      } else if (el.src !== url) {
+        el.src = url;
+      }
+
+      el.style.left = `${item.x}px`;
+      el.style.top = `${item.y}px`;
+      el.style.width = `${item.width}px`;
+      el.style.height = `${item.height}px`;
+      el.style.opacity = String(item.opacity);
+      el.style.zIndex = String(index + 1);
+    });
+
+    for (const [id, el] of existing.entries()) {
+      if (!activeIds.has(id)) {
+        el.remove();
+      }
+    }
   }
 
   private bindEvents(): void {
     const showHud = () => {
       this.controlsBar.classList.add('visible');
-      if (this.hideControlsTimer !== null) {
-        window.clearTimeout(this.hideControlsTimer);
-      }
+      if (this.hideControlsTimer !== null) window.clearTimeout(this.hideControlsTimer);
       this.hideControlsTimer = window.setTimeout(() => {
         this.controlsBar.classList.remove('visible');
-      }, 2200);
+      }, 2000);
     };
 
     window.addEventListener('mousemove', showHud);
     showHud();
 
     window.addEventListener('resize', () => {
-      if (this.hasReceivedState && !this.syncSettings.syncViewport) {
-        this.fitToScreen();
+      if (this.hasReceivedState) {
+        if (!this.syncSettings.syncViewport) {
+          this.fitToScreen();
+        } else {
+          this.render();
+        }
       }
     });
 
-    // Pan by dragging
     this.stageContainer.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 && e.button !== 1) return;
       this.isPanning = true;
@@ -223,7 +274,6 @@ export class DisplayApp {
     this.stageContainer.addEventListener('pointerup', endPan);
     this.stageContainer.addEventListener('pointercancel', endPan);
 
-    // Wheel zoom
     this.stageContainer.addEventListener(
       'wheel',
       (e) => {
@@ -234,51 +284,32 @@ export class DisplayApp {
       { passive: false }
     );
 
-    // HUD Buttons
-    this.root.querySelector('#btn-disp-zoom-in')?.addEventListener('click', () => {
-      this.zoomBy(1.2);
-    });
-    this.root.querySelector('#btn-disp-zoom-out')?.addEventListener('click', () => {
-      this.zoomBy(1 / 1.2);
-    });
-    this.root.querySelector('#btn-disp-fit')?.addEventListener('click', () => {
-      this.fitToScreen();
-    });
+    this.root.querySelector('#btn-disp-zoom-in')?.addEventListener('click', () => this.zoomBy(1.2));
+    this.root.querySelector('#btn-disp-zoom-out')?.addEventListener('click', () => this.zoomBy(1 / 1.2));
+    this.root.querySelector('#btn-disp-fit')?.addEventListener('click', () => this.fitToScreen());
     this.root.querySelector('#btn-disp-fullscreen')?.addEventListener('click', () => {
       this.toggleFullscreen();
     });
 
-    // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'f' || e.key === 'F') {
-        this.toggleFullscreen();
-      } else if (e.key === '0') {
-        this.fitToScreen();
-      } else if (e.key === '+' || e.key === '=') {
-        this.zoomBy(1.2);
-      } else if (e.key === '-') {
-        this.zoomBy(1 / 1.2);
-      }
+      if (e.key === 'f' || e.key === 'F') this.toggleFullscreen();
+      else if (e.key === '0') this.fitToScreen();
+      else if (e.key === '+' || e.key === '=') this.zoomBy(1.2);
+      else if (e.key === '-') this.zoomBy(1 / 1.2);
     });
 
     window.addEventListener('beforeunload', () => {
-      if (this.readyIntervalId !== null) {
-        window.clearInterval(this.readyIntervalId);
-      }
-      this.clearImage();
+      if (this.readyIntervalId !== null) window.clearInterval(this.readyIntervalId);
+      this.clearAllImages();
       this.sync.close();
     });
   }
 
   private toggleFullscreen(): void {
     if (!document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {
-        // Ignore browser fullscreen rejection
-      });
+      document.documentElement.requestFullscreen?.().catch(() => {});
     } else {
-      document.exitFullscreen?.().catch(() => {
-        // Ignore
-      });
+      document.exitFullscreen?.().catch(() => {});
     }
   }
 
@@ -299,23 +330,33 @@ export class DisplayApp {
   private fitToScreen(): void {
     const rect = this.stageContainer.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const scaleX = rect.width / Math.max(1, this.scene.imageWidth);
-    const scaleY = rect.height / Math.max(1, this.scene.imageHeight);
-    this.viewport.zoom = Math.min(scaleX, scaleY);
-    this.viewport.panX = 0;
-    this.viewport.panY = 0;
+    const bounds = computeSceneImageBounds(this.scene);
+    const scaleX = rect.width / Math.max(1, bounds.width);
+    const scaleY = rect.height / Math.max(1, bounds.height);
+    const zoom = Math.min(scaleX, scaleY);
+    const cx = bounds.x + bounds.width / 2;
+    const cy = bounds.y + bounds.height / 2;
+    this.viewport.zoom = zoom;
+    this.viewport.panX = -cx * zoom;
+    this.viewport.panY = -cy * zoom;
     this.applyTransform();
   }
 
   private applyTransform(): void {
-    this.stageLayer.style.transform = `translate(-50%, -50%) translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
+    this.worldStage.style.transform = `translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
     this.zoomLabel.textContent = `${Math.round(this.viewport.zoom * 100)}%`;
+    this.render();
   }
 
   private render(): void {
-    // Window B ALWAYS renders with 100% opaque darkness outside illuminated regions
+    if (!this.hasReceivedState) return;
+    const rect = this.stageContainer.getBoundingClientRect();
     this.renderer.renderLightingMask(this.lightCanvas, this.scene, {
       fogOpacity: 1.0,
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
+      clipToImages: false,
     });
   }
 }

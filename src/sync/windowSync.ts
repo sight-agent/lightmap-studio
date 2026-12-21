@@ -1,4 +1,9 @@
-import type { DisplaySyncSettings, SceneData, SyncMessage } from '../core/types';
+import type {
+  DisplaySyncSettings,
+  SceneData,
+  SyncImagePayload,
+  SyncMessage,
+} from '../core/types';
 
 export const SYNC_CHANNEL_NAME = 'lightmap-studio-sync-v1';
 
@@ -35,15 +40,22 @@ export class WindowSyncChannel {
 
   sendFullState(
     scene: SceneData,
-    imageBlob: Blob | null,
+    imageBlobs: SyncImagePayload[],
     displaySync: DisplaySyncSettings
   ): void {
     this.send({
       type: 'FULL_STATE',
       scene,
-      imageBlob,
-      imageMime: imageBlob ? imageBlob.type : null,
+      imageBlobs,
       displaySync,
+    });
+  }
+
+  sendImagesUpdate(scene: SceneData, imageBlobs: SyncImagePayload[]): void {
+    this.send({
+      type: 'IMAGES_UPDATE',
+      scene,
+      imageBlobs,
     });
   }
 
