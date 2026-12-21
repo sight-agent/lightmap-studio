@@ -2,6 +2,7 @@ import { computeSceneImageBounds } from '../core/geometry';
 import { createEmptyScene } from '../core/serialization';
 import type {
   DisplaySyncSettings,
+  DrawingStroke,
   SceneData,
   SyncImagePayload,
   SyncMessage,
@@ -13,7 +14,9 @@ import { ICONS } from './icons';
 
 /**
  * Window B (Display):
- * Pure real-time illuminated output supporting arbitrary multi-image/GIF collages.
+ * Pure real-time illuminated output supporting multi-image/GIF collages,
+ * colored marks clipped beneath the darkness mask, and an ephemeral drag crosshair
+ * whenever a light is actively being positioned in Window A.
  */
 export class DisplayApp {
   private root: HTMLElement;
@@ -25,12 +28,23 @@ export class DisplayApp {
   private hasReceivedState = false;
 
   private viewport: ViewportTransform = { panX: 0, panY: 0, zoom: 1 };
-  private syncSettings: DisplaySyncSettings = { syncViewport: false, viewport: null };
+  private syncSettings: DisplaySyncSettings = {
+    syncViewport: false,
+    viewport: null,
+    showDragCrosshair: true,
+  };
+
+  private draftStroke: DrawingStroke | null = null;
+  private activeDragLightIds: string[] = [];
+  private dragIndicatorAlpha = 0;
+  private fadeRafId: number | null = null;
 
   private stageContainer!: HTMLDivElement;
   private worldStage!: HTMLDivElement;
   private imagesLayer!: HTMLDivElement;
+  private drawingsCanvas!: HTMLCanvasElement;
   private lightCanvas!: HTMLCanvasElement;
+  private indicatorCanvas!: HTMLCanvasElement;
   private emptyBanner!: HTMLDivElement;
   private controlsBar!: HTMLDivElement;
   private zoomLabel!: HTMLButtonElement;
@@ -60,7 +74,9 @@ export class DisplayApp {
           <div class="world-stage" id="display-world-stage" style="display: none;">
             <div class="images-layer" id="display-images-layer"></div>
           </div>
+          <canvas id="display-drawings-canvas" class="drawings-canvas" style="display: none;"></canvas>
           <canvas id="display-lighting-canvas" class="lighting-canvas" style="display: none;"></canvas>
+          <canvas id="display-indicator-canvas" class="indicator-canvas" data-dragging-lights="0" style="display: none;"></canvas>
           <div class="display-empty" id="display-empty">
             <div class="display-empty-card">
               <div class="pulse-dot"></div>
@@ -81,7 +97,9 @@ export class DisplayApp {
     this.stageContainer = this.root.querySelector('#display-viewport') as HTMLDivElement;
     this.worldStage = this.root.querySelector('#display-world-stage') as HTMLDivElement;
     this.imagesLayer = this.root.querySelector('#display-images-layer') as HTMLDivElement;
+    this.drawingsCanvas = this.root.querySelector('#display-drawings-canvas') as HTMLCanvasElement;
     this.lightCanvas = this.root.querySelector('#display-lighting-canvas') as HTMLCanvasElement;
+    this.indicatorCanvas = this.root.querySelector('#display-indicator-canvas') as HTMLCanvasElement;
     this.emptyBanner = this.root.querySelector('#display-empty') as HTMLDivElement;
     this.controlsBar = this.root.querySelector('#display-hud') as HTMLDivElement;
     this.zoomLabel = this.root.querySelector('#btn-disp-fit') as HTMLButtonElement;
@@ -107,22 +125,28 @@ export class DisplayApp {
         case 'FULL_STATE': {
           this.hasReceivedState = true;
           this.scene = msg.scene;
-          this.syncSettings = msg.displaySync;
+          this.syncSettings = {
+            syncViewport: msg.displaySync.syncViewport,
+            viewport: msg.displaySync.viewport,
+            showDragCrosshair: msg.displaySync.showDragCrosshair ?? true,
+          };
           this.replaceImageBlobs(msg.imageBlobs);
 
           this.worldStage.style.display = 'block';
+          this.drawingsCanvas.style.display = 'block';
           this.lightCanvas.style.display = 'block';
+          this.indicatorCanvas.style.display = 'block';
           this.emptyBanner.style.display = 'none';
           this.syncImageDom();
 
-          if (msg.displaySync.syncViewport && msg.displaySync.viewport) {
-            this.viewport = { ...msg.displaySync.viewport };
+          if (this.syncSettings.syncViewport && this.syncSettings.viewport) {
+            this.viewport = { ...this.syncSettings.viewport };
             this.applyTransform();
           } else {
             this.fitToScreen();
           }
 
-          this.render();
+          this.renderAll();
           this.sync.send({ type: 'DISPLAY_PONG' });
           break;
         }
@@ -131,21 +155,39 @@ export class DisplayApp {
           this.scene = msg.scene;
           this.replaceImageBlobs(msg.imageBlobs);
           this.syncImageDom();
-          this.render();
+          this.renderAll();
           break;
         }
 
         case 'SCENE_UPDATE': {
           this.scene = msg.scene;
           this.syncImageDom();
-          this.render();
+          this.renderAll();
+          break;
+        }
+
+        case 'DRAFT_STROKE_UPDATE': {
+          this.draftStroke = msg.stroke;
+          this.renderDrawingsOnly();
+          break;
+        }
+
+        case 'ACTIVE_DRAG_LIGHTS': {
+          this.handleActiveDragLights(msg.lightIds);
           break;
         }
 
         case 'VIEWPORT_UPDATE': {
-          this.syncSettings = msg.displaySync;
-          if (msg.displaySync.syncViewport && msg.displaySync.viewport) {
-            this.viewport = { ...msg.displaySync.viewport };
+          this.syncSettings = {
+            syncViewport: msg.displaySync.syncViewport,
+            viewport: msg.displaySync.viewport,
+            showDragCrosshair: msg.displaySync.showDragCrosshair ?? true,
+          };
+          if (!this.syncSettings.showDragCrosshair) {
+            this.clearDragIndicatorImmediate();
+          }
+          if (this.syncSettings.syncViewport && this.syncSettings.viewport) {
+            this.viewport = { ...this.syncSettings.viewport };
             this.applyTransform();
           }
           break;
@@ -158,10 +200,62 @@ export class DisplayApp {
     });
   }
 
+  private handleActiveDragLights(lightIds: string[]): void {
+    if (!this.syncSettings.showDragCrosshair) {
+      this.clearDragIndicatorImmediate();
+      return;
+    }
+
+    if (this.fadeRafId !== null) {
+      cancelAnimationFrame(this.fadeRafId);
+      this.fadeRafId = null;
+    }
+
+    if (lightIds.length > 0) {
+      this.activeDragLightIds = lightIds;
+      this.dragIndicatorAlpha = 1;
+      this.indicatorCanvas.dataset.draggingLights = String(lightIds.length);
+      this.renderIndicatorsOnly();
+    } else if (this.activeDragLightIds.length > 0) {
+      this.indicatorCanvas.dataset.draggingLights = '0';
+      const startTime = performance.now();
+      const durationMs = 200;
+      const startAlpha = this.dragIndicatorAlpha;
+
+      const step = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(1, elapsed / durationMs);
+        this.dragIndicatorAlpha = startAlpha * (1 - progress);
+        if (progress < 1) {
+          this.renderIndicatorsOnly();
+          this.fadeRafId = requestAnimationFrame(step);
+        } else {
+          this.fadeRafId = null;
+          this.activeDragLightIds = [];
+          this.dragIndicatorAlpha = 0;
+          this.renderIndicatorsOnly();
+        }
+      };
+      this.fadeRafId = requestAnimationFrame(step);
+    } else {
+      this.indicatorCanvas.dataset.draggingLights = '0';
+    }
+  }
+
+  private clearDragIndicatorImmediate(): void {
+    if (this.fadeRafId !== null) {
+      cancelAnimationFrame(this.fadeRafId);
+      this.fadeRafId = null;
+    }
+    this.activeDragLightIds = [];
+    this.dragIndicatorAlpha = 0;
+    this.indicatorCanvas.dataset.draggingLights = '0';
+    this.renderIndicatorsOnly();
+  }
+
   private replaceImageBlobs(payloads: SyncImagePayload[]): void {
     const incomingIds = new Set(payloads.map((p) => p.id));
 
-    // Revoke URLs no longer present
     for (const [id, url] of this.imageUrls.entries()) {
       if (!incomingIds.has(id)) {
         URL.revokeObjectURL(url);
@@ -169,7 +263,6 @@ export class DisplayApp {
       }
     }
 
-    // Create URLs for new blobs (keep existing ones so animated GIFs don't reset!)
     for (const item of payloads) {
       if (!this.imageUrls.has(item.id)) {
         this.imageUrls.set(item.id, URL.createObjectURL(item.blob));
@@ -185,10 +278,6 @@ export class DisplayApp {
     this.imagesLayer.innerHTML = '';
   }
 
-  /**
-   * Reconciles `<img>` nodes inside `#display-images-layer` without destroying existing GIF nodes
-   * so animated GIFs keep playing smoothly while being moved or resized.
-   */
   private syncImageDom(): void {
     const existing = new Map<string, HTMLImageElement>();
     this.imagesLayer.querySelectorAll<HTMLImageElement>('img[data-img-id]').forEach((el) => {
@@ -246,7 +335,7 @@ export class DisplayApp {
         if (!this.syncSettings.syncViewport) {
           this.fitToScreen();
         } else {
-          this.render();
+          this.renderAll();
         }
       }
     });
@@ -300,6 +389,7 @@ export class DisplayApp {
 
     window.addEventListener('beforeunload', () => {
       if (this.readyIntervalId !== null) window.clearInterval(this.readyIntervalId);
+      if (this.fadeRafId !== null) cancelAnimationFrame(this.fadeRafId);
       this.clearAllImages();
       this.sync.close();
     });
@@ -345,10 +435,28 @@ export class DisplayApp {
   private applyTransform(): void {
     this.worldStage.style.transform = `translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
     this.zoomLabel.textContent = `${Math.round(this.viewport.zoom * 100)}%`;
-    this.render();
+    this.renderAll();
   }
 
-  private render(): void {
+  private renderAll(): void {
+    if (!this.hasReceivedState) return;
+    this.renderDrawingsOnly();
+    this.renderLightingOnly();
+    this.renderIndicatorsOnly();
+  }
+
+  private renderDrawingsOnly(): void {
+    if (!this.hasReceivedState) return;
+    const rect = this.stageContainer.getBoundingClientRect();
+    this.renderer.renderDrawings(this.drawingsCanvas, this.scene, {
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
+      draftStroke: this.draftStroke,
+    });
+  }
+
+  private renderLightingOnly(): void {
     if (!this.hasReceivedState) return;
     const rect = this.stageContainer.getBoundingClientRect();
     this.renderer.renderLightingMask(this.lightCanvas, this.scene, {
@@ -357,6 +465,18 @@ export class DisplayApp {
       viewportWidth: rect.width || window.innerWidth,
       viewportHeight: rect.height || window.innerHeight,
       clipToImages: false,
+    });
+  }
+
+  private renderIndicatorsOnly(): void {
+    if (!this.hasReceivedState) return;
+    const rect = this.stageContainer.getBoundingClientRect();
+    this.renderer.renderDisplayDragIndicators(this.indicatorCanvas, this.scene, {
+      lightIds: this.activeDragLightIds,
+      alpha: this.dragIndicatorAlpha,
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
     });
   }
 }

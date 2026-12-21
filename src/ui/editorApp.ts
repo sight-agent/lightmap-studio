@@ -4,6 +4,7 @@ import {
   computeSceneContentBounds,
   distance,
   normalizeRect,
+  simplifyStrokePoints,
   snapPoint,
 } from '../core/geometry';
 import { SceneStore } from '../core/sceneStore';
@@ -12,6 +13,7 @@ import {
   emptySelection,
   getSingleSelectedItem,
   hitTestScene,
+  hitTestStroke,
   isItemSelected,
   isSelectionEmpty,
   pruneSelection,
@@ -22,6 +24,7 @@ import {
 import { createEmptyScene, SceneSerializationError } from '../core/serialization';
 import type {
   DisplaySyncSettings,
+  DrawingStroke,
   EditorTool,
   LightSource,
   MapImageItem,
@@ -52,6 +55,21 @@ import { LightingRenderer } from '../render/lightingRenderer';
 import { WindowSyncChannel } from '../sync/windowSync';
 import { ICONS } from './icons';
 
+export const DRAW_COLORS = [
+  { hex: '#ef4444', name: 'Red' },
+  { hex: '#f59e0b', name: 'Amber' },
+  { hex: '#22c55e', name: 'Green' },
+  { hex: '#38bdf8', name: 'Sky' },
+  { hex: '#a855f7', name: 'Violet' },
+  { hex: '#f8fafc', name: 'White' },
+] as const;
+
+export const DRAW_SIZES = [
+  { size: 3, dot: 4, label: 'S' },
+  { size: 6, dot: 7, label: 'M' },
+  { size: 12, dot: 10, label: 'L' },
+] as const;
+
 type DragState =
   | {
       type: 'pan';
@@ -77,6 +95,7 @@ type DragState =
       startClientY: number;
       lastWorld: Point;
       clickedDoorId: string | null;
+      broadcastingLightIds: string[];
       moved: boolean;
       startedTx: boolean;
     }
@@ -96,6 +115,15 @@ type DragState =
       imageId: string;
       corner: ResizeCorner;
       origRect: Rect;
+      startedTx: boolean;
+    }
+  | {
+      type: 'drawStroke';
+      startWorld: Point;
+      stroke: DrawingStroke;
+    }
+  | {
+      type: 'eraseStrokes';
       startedTx: boolean;
     };
 
@@ -121,8 +149,15 @@ export class EditorApp {
   private showLightRadii = true;
   private gmFogOpacity = 0.56;
   private syncViewportToDisplay = false;
+  private showDragCrosshair = true;
   private inspectorOpen = true;
   private isHydrating = true;
+
+  // Draw tool state
+  private drawColor: string = DRAW_COLORS[0].hex;
+  private drawWidth: number = DRAW_SIZES[1].size;
+  private drawEraser = false;
+  private draftStroke: DrawingStroke | null = null;
 
   private viewport: ViewportTransform = { panX: 0, panY: 0, zoom: 1 };
 
@@ -132,6 +167,7 @@ export class EditorApp {
   private hoveredSegmentId: string | null = null;
   private hoveredLightId: string | null = null;
   private hoveredImageId: string | null = null;
+  private hoveredStrokeId: string | null = null;
   private hoveredEndpoint: { segmentId: string; end: 'start' | 'end' } | null = null;
   private hoveredRadiusHandle = false;
   private hoveredResizeHandle: { imageId: string; corner: ResizeCorner } | null = null;
@@ -149,8 +185,10 @@ export class EditorApp {
   private canvasViewport!: HTMLDivElement;
   private worldStage!: HTMLDivElement;
   private imagesLayer!: HTMLDivElement;
+  private drawingsCanvas!: HTMLCanvasElement;
   private lightingCanvas!: HTMLCanvasElement;
   private overlayCanvas!: HTMLCanvasElement;
+  private drawBar!: HTMLDivElement;
   private fileNameEl!: HTMLSpanElement;
   private dirtyDot!: HTMLSpanElement;
   private displayStatusDot!: HTMLSpanElement;
@@ -170,6 +208,7 @@ export class EditorApp {
   private displayMenu!: HTMLDivElement;
   private shortcutsPopover!: HTMLDivElement;
   private syncCheckDot!: HTMLSpanElement;
+  private crosshairCheckDot!: HTMLSpanElement;
   private inputImageFile!: HTMLInputElement;
   private inputJsonFile!: HTMLInputElement;
 
@@ -194,12 +233,29 @@ export class EditorApp {
   }
 
   private buildTemplate(): string {
+    const swatchesHtml = DRAW_COLORS.map(
+      (c, i) => `
+        <button type="button" class="swatch-btn ${i === 0 ? 'active' : ''}" data-draw-color="${c.hex}" title="${c.name}" aria-label="${c.name}">
+          <span class="swatch-dot" style="background:${c.hex};"></span>
+        </button>
+      `
+    ).join('');
+
+    const sizesHtml = DRAW_SIZES.map(
+      (s, i) => `
+        <button type="button" class="size-btn ${i === 1 ? 'active' : ''}" data-draw-size="${s.size}" title="Size ${s.label}" aria-label="Size ${s.label}">
+          <span class="size-dot" style="width:${s.dot}px;height:${s.dot}px;"></span>
+        </button>
+      `
+    ).join('');
+
     return `
       <div class="editor-shell" data-testid="editor-root">
         <main class="canvas-viewport" id="canvas-viewport">
           <div class="world-stage" id="editor-world-stage">
             <div class="images-layer" id="editor-images-layer"></div>
           </div>
+          <canvas id="editor-drawings-canvas" class="drawings-canvas"></canvas>
           <canvas id="editor-lighting-canvas" class="lighting-canvas"></canvas>
           <canvas id="editor-overlay-canvas" class="overlay-canvas"></canvas>
           <div class="toast" id="editor-toast" role="status" aria-live="polite"></div>
@@ -266,6 +322,9 @@ export class EditorApp {
           <button type="button" class="icon-btn" data-tool="light" title="Light (L)">
             ${ICONS.light}<span>Light</span>
           </button>
+          <button type="button" class="icon-btn" data-tool="draw" title="Draw Marks (P)">
+            ${ICONS.pen}<span>Draw</span>
+          </button>
 
           <div class="hud-sep"></div>
 
@@ -280,6 +339,20 @@ export class EditorApp {
           </button>
           <button type="button" class="icon-btn toggle-on" id="btn-toggle-radii" title="Show light radii" aria-pressed="true">
             ${ICONS.radii}
+          </button>
+        </div>
+
+        <!-- CONTEXTUAL DRAW SUB-PILL (visible only when Draw tool is active) -->
+        <div class="hud-pill hud-draw-bar" id="draw-bar" role="toolbar" aria-label="Draw options">
+          ${swatchesHtml}
+          <div class="hud-sep"></div>
+          ${sizesHtml}
+          <div class="hud-sep"></div>
+          <button type="button" class="icon-btn compact" id="btn-draw-eraser" title="Eraser (E)" aria-pressed="false">
+            ${ICONS.eraser}
+          </button>
+          <button type="button" class="icon-btn compact danger" id="btn-clear-strokes" title="Clear Marks">
+            ${ICONS.trash}
           </button>
         </div>
 
@@ -302,6 +375,10 @@ export class EditorApp {
               <button type="button" class="menu-item" id="btn-sync-viewport">
                 <span>Sync Viewport</span>
                 <span class="check-mark" id="sync-check-dot"></span>
+              </button>
+              <button type="button" class="menu-item" id="btn-toggle-drag-crosshair">
+                <span>Drag Crosshair</span>
+                <span class="check-mark on" id="crosshair-check-dot"></span>
               </button>
             </div>
           </div>
@@ -368,7 +445,8 @@ export class EditorApp {
               <div class="shortcut-row"><span>Wall</span><span class="kbd">W</span></div>
               <div class="shortcut-row"><span>Door</span><span class="kbd">D</span></div>
               <div class="shortcut-row"><span>Light</span><span class="kbd">L</span></div>
-              <div class="shortcut-row"><span>Multi-select</span><span class="kbd">Shift</span></div>
+              <div class="shortcut-row"><span>Draw Marks</span><span class="kbd">P</span></div>
+              <div class="shortcut-row"><span>Straight Line</span><span class="kbd">Shift</span></div>
               <div class="shortcut-row"><span>Select All</span><span class="kbd">Ctrl+A</span></div>
               <div class="shortcut-row"><span>End Chain</span><span class="kbd">Esc</span></div>
               <div class="shortcut-row"><span>Pan</span><span class="kbd">Space</span></div>
@@ -390,8 +468,10 @@ export class EditorApp {
     this.canvasViewport = this.root.querySelector('#canvas-viewport') as HTMLDivElement;
     this.worldStage = this.root.querySelector('#editor-world-stage') as HTMLDivElement;
     this.imagesLayer = this.root.querySelector('#editor-images-layer') as HTMLDivElement;
+    this.drawingsCanvas = this.root.querySelector('#editor-drawings-canvas') as HTMLCanvasElement;
     this.lightingCanvas = this.root.querySelector('#editor-lighting-canvas') as HTMLCanvasElement;
     this.overlayCanvas = this.root.querySelector('#editor-overlay-canvas') as HTMLCanvasElement;
+    this.drawBar = this.root.querySelector('#draw-bar') as HTMLDivElement;
     this.fileNameEl = this.root.querySelector('#file-badge-name') as HTMLSpanElement;
     this.dirtyDot = this.root.querySelector('#dirty-dot') as HTMLSpanElement;
     this.displayStatusDot = this.root.querySelector('#display-status-dot') as HTMLSpanElement;
@@ -411,6 +491,7 @@ export class EditorApp {
     this.displayMenu = this.root.querySelector('#display-menu') as HTMLDivElement;
     this.shortcutsPopover = this.root.querySelector('#shortcuts-popover') as HTMLDivElement;
     this.syncCheckDot = this.root.querySelector('#sync-check-dot') as HTMLSpanElement;
+    this.crosshairCheckDot = this.root.querySelector('#crosshair-check-dot') as HTMLSpanElement;
     this.inputImageFile = this.root.querySelector('#input-image-file') as HTMLInputElement;
     this.inputJsonFile = this.root.querySelector('#input-json-file') as HTMLInputElement;
   }
@@ -482,6 +563,7 @@ export class EditorApp {
     return {
       syncViewport: this.syncViewportToDisplay,
       viewport: this.syncViewportToDisplay ? { ...this.viewport } : null,
+      showDragCrosshair: this.showDragCrosshair,
     };
   }
 
@@ -544,11 +626,17 @@ export class EditorApp {
     this.root.querySelector('#btn-clear-scene')?.addEventListener('click', () => {
       this.closeAllPopovers();
       const scene = this.store.getScene();
-      if (scene.segments.length === 0 && scene.lights.length === 0) return;
+      if (
+        scene.segments.length === 0 &&
+        scene.lights.length === 0 &&
+        scene.strokes.length === 0
+      ) {
+        return;
+      }
       this.selection = emptySelection();
       this.chainStart = null;
       this.store.clearAll({ includeImages: false });
-      this.showToast('Cleared walls & lights');
+      this.showToast('Cleared scene');
     });
     this.root.querySelector('#btn-reset-cache')?.addEventListener('click', () => {
       this.closeAllPopovers();
@@ -574,6 +662,37 @@ export class EditorApp {
       btn.addEventListener('click', () => {
         this.setTool(btn.dataset.tool as EditorTool);
       });
+    });
+
+    // Draw sub-pill controls
+    this.drawBar.querySelectorAll<HTMLButtonElement>('[data-draw-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.drawColor = btn.dataset.drawColor!;
+        this.setDrawEraser(false);
+        this.drawBar.querySelectorAll<HTMLButtonElement>('[data-draw-color]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.drawColor === this.drawColor);
+        });
+      });
+    });
+
+    this.drawBar.querySelectorAll<HTMLButtonElement>('[data-draw-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.drawWidth = Number(btn.dataset.drawSize);
+        this.setDrawEraser(false);
+        this.drawBar.querySelectorAll<HTMLButtonElement>('[data-draw-size]').forEach((b) => {
+          b.classList.toggle('active', Number(b.dataset.drawSize) === this.drawWidth);
+        });
+      });
+    });
+
+    this.drawBar.querySelector('#btn-draw-eraser')?.addEventListener('click', () => {
+      this.setDrawEraser(!this.drawEraser);
+    });
+
+    this.drawBar.querySelector('#btn-clear-strokes')?.addEventListener('click', () => {
+      if (this.store.clearStrokes()) {
+        this.showToast('Marks cleared');
+      }
     });
 
     // Iconic option toggles
@@ -632,6 +751,12 @@ export class EditorApp {
       this.sync.sendViewportUpdate(this.getDisplaySyncSettings());
     });
 
+    this.root.querySelector('#btn-toggle-drag-crosshair')?.addEventListener('click', () => {
+      this.showDragCrosshair = !this.showDragCrosshair;
+      this.crosshairCheckDot.classList.toggle('on', this.showDragCrosshair);
+      this.sync.sendViewportUpdate(this.getDisplaySyncSettings());
+    });
+
     // Inspector dock toggle
     const btnInspector = this.root.querySelector('#btn-toggle-inspector') as HTMLButtonElement;
     btnInspector.addEventListener('click', () => {
@@ -665,8 +790,7 @@ export class EditorApp {
     this.canvasViewport.addEventListener('pointermove', (e) => this.onPointerMove(e));
     this.canvasViewport.addEventListener('pointerup', (e) => this.onPointerUp(e));
     this.canvasViewport.addEventListener('pointercancel', () => {
-      this.drag = null;
-      this.renderOverlayOnly();
+      this.cancelActiveDrag();
     });
     this.canvasViewport.addEventListener('dblclick', () => {
       if (this.chainStart) {
@@ -723,12 +847,15 @@ export class EditorApp {
       }
     });
 
+    window.addEventListener('blur', () => {
+      this.cancelActiveDrag();
+    });
+
     window.addEventListener('resize', () => {
       this.applyTransform();
       this.renderOverlayOnly();
     });
 
-    // Flush IndexedDB cache immediately when hiding or leaving page
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         void this.autosaver.flush();
@@ -736,8 +863,32 @@ export class EditorApp {
     });
     window.addEventListener('pagehide', () => {
       if (this.pingIntervalId !== null) window.clearInterval(this.pingIntervalId);
+      this.sync.sendActiveDragLights([]);
       void this.autosaver.flush();
     });
+  }
+
+  private cancelActiveDrag(): void {
+    if (this.drag?.type === 'moveSelection' && this.drag.broadcastingLightIds.length > 0) {
+      this.sync.sendActiveDragLights([]);
+    }
+    if (this.drag?.type === 'drawStroke') {
+      this.draftStroke = null;
+      this.sync.sendDraftStrokeUpdate(null);
+      this.renderDrawingsOnly();
+    }
+    this.drag = null;
+    this.renderOverlayOnly();
+  }
+
+  private setDrawEraser(enabled: boolean): void {
+    this.drawEraser = enabled;
+    const btn = this.drawBar.querySelector('#btn-draw-eraser') as HTMLButtonElement | null;
+    if (btn) {
+      btn.classList.toggle('active', enabled);
+      btn.setAttribute('aria-pressed', String(enabled));
+    }
+    this.updateCursor();
   }
 
   private setTool(next: EditorTool): void {
@@ -746,6 +897,7 @@ export class EditorApp {
     this.root.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tool === next);
     });
+    this.drawBar.classList.toggle('visible', next === 'draw');
     this.updateCursor();
     this.renderOverlayOnly();
   }
@@ -755,7 +907,12 @@ export class EditorApp {
       this.canvasViewport.style.cursor = this.drag?.type === 'pan' ? 'grabbing' : 'grab';
       return;
     }
-    if (this.tool === 'wall' || this.tool === 'door' || this.tool === 'light') {
+    if (
+      this.tool === 'wall' ||
+      this.tool === 'door' ||
+      this.tool === 'light' ||
+      this.tool === 'draw'
+    ) {
       this.canvasViewport.style.cursor = 'crosshair';
       return;
     }
@@ -769,6 +926,7 @@ export class EditorApp {
       this.hoveredEndpoint ||
       this.hoveredRadiusHandle ||
       this.hoveredSegmentId ||
+      this.hoveredStrokeId ||
       (this.hoveredImageId && this.selection.imageIds.includes(this.hoveredImageId))
     ) {
       this.canvasViewport.style.cursor = 'pointer';
@@ -798,6 +956,7 @@ export class EditorApp {
         lightIds: scene.lights.map((l) => l.id),
         segmentIds: scene.segments.map((s) => s.id),
         imageIds: scene.images.filter((i) => !i.locked).map((i) => i.id),
+        strokeIds: scene.strokes.map((st) => st.id),
       };
       this.renderSidebar(scene);
       this.renderOverlayOnly();
@@ -841,7 +1000,12 @@ export class EditorApp {
     else if (k === 'w' || k === '2') this.setTool('wall');
     else if (k === 'd' || k === '3') this.setTool('door');
     else if (k === 'l' || k === '4') this.setTool('light');
-    else if (k === '0') this.fitToViewport();
+    else if (k === 'p' || k === '5') {
+      this.setDrawEraser(false);
+      this.setTool('draw');
+    } else if (k === 'e' && this.tool === 'draw') {
+      this.setDrawEraser(!this.drawEraser);
+    } else if (k === '0') this.fitToViewport();
     else if (k === '+' || k === '=') this.zoomBy(1.2);
     else if (k === '-') this.zoomBy(1 / 1.2);
     else if (e.key === 'Escape') {
@@ -911,10 +1075,39 @@ export class EditorApp {
       return;
     }
 
-    if (e.button !== 0) return;
-
     const world = this.screenToWorld(e.clientX, e.clientY);
     const scene = this.store.getScene();
+
+    // ==================== DRAW / ERASE MARKS MODE ====================
+    if (this.tool === 'draw') {
+      // Right-click or Eraser mode erases strokes on touch
+      if (e.button === 2 || (e.button === 0 && this.drawEraser)) {
+        this.drag = { type: 'eraseStrokes', startedTx: false };
+        this.canvasViewport.setPointerCapture(e.pointerId);
+        this.eraseStrokeAt(world);
+        return;
+      }
+      if (e.button !== 0) return;
+
+      const draft: DrawingStroke = {
+        id: 'draft-stroke',
+        color: this.drawColor,
+        width: this.drawWidth,
+        points: [{ x: world.x, y: world.y }],
+      };
+      this.draftStroke = draft;
+      this.drag = {
+        type: 'drawStroke',
+        startWorld: world,
+        stroke: draft,
+      };
+      this.canvasViewport.setPointerCapture(e.pointerId);
+      this.renderDrawingsOnly();
+      this.sync.sendDraftStrokeUpdate(draft);
+      return;
+    }
+
+    if (e.button !== 0) return;
 
     if (this.tool === 'wall' || this.tool === 'door') {
       const snapped = this.computeSnappedPoint(world);
@@ -938,15 +1131,18 @@ export class EditorApp {
       const hit = hitTestScene(scene, world, this.viewport.zoom, this.selection);
       if (hit.lightId) {
         this.selection = singleSelection({ type: 'light', id: hit.lightId });
+        const lightIds = [hit.lightId];
         this.drag = {
           type: 'moveSelection',
           startClientX: e.clientX,
           startClientY: e.clientY,
           lastWorld: world,
           clickedDoorId: null,
+          broadcastingLightIds: lightIds,
           moved: false,
           startedTx: false,
         };
+        this.sync.sendActiveDragLights(lightIds);
         this.canvasViewport.setPointerCapture(e.pointerId);
         this.renderSidebar(scene);
         this.renderOverlayOnly();
@@ -990,7 +1186,7 @@ export class EditorApp {
       return;
     }
 
-    // 3. Segment endpoint handle (only when not multi-selecting so dragging any selected wall moves the whole group)
+    // 3. Segment endpoint handle (only when not multi-selecting)
     if (hit.endpoint && !e.shiftKey && selectionCount(this.selection) <= 1) {
       this.selection = singleSelection({ type: 'segment', id: hit.endpoint.segmentId });
       this.drag = {
@@ -1005,12 +1201,14 @@ export class EditorApp {
       return;
     }
 
-    // 4. Clicked a Light or Segment
+    // 4. Clicked a Light, Segment, or Stroke
     const directItem: SelectionItem | null = hit.lightId
       ? { type: 'light', id: hit.lightId }
       : hit.segment
         ? { type: 'segment', id: hit.segment.id }
-        : null;
+        : hit.stroke
+          ? { type: 'stroke', id: hit.stroke.id }
+          : null;
 
     if (directItem) {
       if (e.shiftKey) {
@@ -1030,12 +1228,18 @@ export class EditorApp {
         hit.segment?.kind === 'door' &&
         selectionCount(this.selection) === 1;
 
+      const dragLightIds = [...this.selection.lightIds];
+      if (dragLightIds.length > 0) {
+        this.sync.sendActiveDragLights(dragLightIds);
+      }
+
       this.drag = {
         type: 'moveSelection',
         startClientX: e.clientX,
         startClientY: e.clientY,
         lastWorld: world,
         clickedDoorId: isSingleDoorClick ? directItem.id : null,
+        broadcastingLightIds: dragLightIds,
         moved: false,
         startedTx: false,
       };
@@ -1054,12 +1258,18 @@ export class EditorApp {
         return;
       }
 
+      const dragLightIds = [...this.selection.lightIds];
+      if (dragLightIds.length > 0) {
+        this.sync.sendActiveDragLights(dragLightIds);
+      }
+
       this.drag = {
         type: 'moveSelection',
         startClientX: e.clientX,
         startClientY: e.clientY,
         lastWorld: world,
         clickedDoorId: null,
+        broadcastingLightIds: dragLightIds,
         moved: false,
         startedTx: false,
       };
@@ -1067,10 +1277,7 @@ export class EditorApp {
       return;
     }
 
-    // 6. Empty canvas OR unselected image:
-    //    - If dragged > 4px -> Marquee Box Selection!
-    //    - If clean click on an unselected unlocked image -> selects that image!
-    //    - If clean click on empty canvas -> clears selection!
+    // 6. Empty canvas OR unselected image -> marquee box selection (or click to select image)
     this.drag = {
       type: 'marquee',
       startClientX: e.clientX,
@@ -1085,6 +1292,16 @@ export class EditorApp {
     this.canvasViewport.setPointerCapture(e.pointerId);
   }
 
+  private eraseStrokeAt(world: Point): void {
+    const hit = hitTestStroke(this.store.getScene().strokes, world, this.viewport.zoom);
+    if (!hit) return;
+    if (this.drag?.type === 'eraseStrokes' && !this.drag.startedTx) {
+      this.store.beginTransaction();
+      this.drag.startedTx = true;
+    }
+    this.store.removeStroke(hit.id, { recordHistory: false });
+  }
+
   private onPointerMove(e: PointerEvent): void {
     const world = this.screenToWorld(e.clientX, e.clientY);
     this.cursorWorld = world;
@@ -1097,6 +1314,28 @@ export class EditorApp {
           this.viewport.panY = this.drag.originPanY + (e.clientY - this.drag.startClientY);
           this.applyTransform();
           this.renderOverlayOnly();
+          break;
+        }
+        case 'drawStroke': {
+          if (e.shiftKey) {
+            this.drag.stroke.points = [
+              { x: this.drag.startWorld.x, y: this.drag.startWorld.y },
+              { x: world.x, y: world.y },
+            ];
+          } else {
+            const pts = this.drag.stroke.points;
+            const prev = pts[pts.length - 1];
+            if (!prev || distance(prev, world) >= 1.5 / Math.max(0.5, this.viewport.zoom)) {
+              pts.push({ x: world.x, y: world.y });
+            }
+          }
+          this.draftStroke = this.drag.stroke;
+          this.renderDrawingsOnly();
+          this.sync.sendDraftStrokeUpdate(this.drag.stroke);
+          break;
+        }
+        case 'eraseStrokes': {
+          this.eraseStrokeAt(world);
           break;
         }
         case 'marquee': {
@@ -1202,9 +1441,23 @@ export class EditorApp {
       this.hoveredLightId = null;
       this.hoveredSegmentId = null;
       this.hoveredImageId = null;
+      this.hoveredStrokeId = null;
       this.hoveredEndpoint = null;
       this.hoveredRadiusHandle = false;
       this.hoveredResizeHandle = null;
+      this.renderOverlayOnly();
+    } else if (this.tool === 'draw') {
+      this.snapIndicator = null;
+      this.hoveredLightId = null;
+      this.hoveredSegmentId = null;
+      this.hoveredImageId = null;
+      this.hoveredEndpoint = null;
+      this.hoveredRadiusHandle = false;
+      this.hoveredResizeHandle = null;
+      this.hoveredStrokeId = this.drawEraser
+        ? (hitTestStroke(scene.strokes, world, this.viewport.zoom)?.id ?? null)
+        : null;
+      this.updateCursor();
       this.renderOverlayOnly();
     } else {
       this.snapIndicator = null;
@@ -1214,6 +1467,7 @@ export class EditorApp {
       this.hoveredLightId = hit.lightId;
       this.hoveredEndpoint = hit.endpoint;
       this.hoveredSegmentId = hit.segment?.id ?? null;
+      this.hoveredStrokeId = hit.stroke?.id ?? null;
       this.hoveredImageId = hit.image?.id ?? null;
       this.updateCursor();
       this.renderOverlayOnly();
@@ -1230,8 +1484,22 @@ export class EditorApp {
       this.canvasViewport.releasePointerCapture(e.pointerId);
     }
 
-    if (finished.type === 'moveSelection' && finished.clickedDoorId && !finished.moved) {
-      this.store.toggleDoor(finished.clickedDoorId);
+    if (finished.type === 'moveSelection') {
+      if (finished.broadcastingLightIds.length > 0) {
+        this.sync.sendActiveDragLights([]);
+      }
+      if (finished.clickedDoorId && !finished.moved) {
+        this.store.toggleDoor(finished.clickedDoorId);
+      }
+    } else if (finished.type === 'drawStroke') {
+      const simplified = simplifyStrokePoints(finished.stroke.points, 2.0);
+      this.draftStroke = null;
+      this.sync.sendDraftStrokeUpdate(null);
+      if (simplified.length > 0) {
+        this.store.addStroke(simplified, finished.stroke.color, finished.stroke.width);
+      } else {
+        this.renderDrawingsOnly();
+      }
     } else if (finished.type === 'marquee' && !finished.moved) {
       if (finished.clickedUnselectedImageId) {
         const imgItem: SelectionItem = { type: 'image', id: finished.clickedUnselectedImageId };
@@ -1248,9 +1516,6 @@ export class EditorApp {
     this.renderOverlayOnly();
   }
 
-  /**
-   * Reconciles `<img>` nodes inside `#editor-images-layer` without replacing unchanged GIF nodes.
-   */
   private syncImageDom(scene: SceneData): void {
     const existing = new Map<string, HTMLImageElement>();
     this.imagesLayer.querySelectorAll<HTMLImageElement>('img[data-img-id]').forEach((el) => {
@@ -1292,8 +1557,19 @@ export class EditorApp {
   }
 
   private renderCanvas(): void {
+    this.renderDrawingsOnly();
     this.renderLightingOnly();
     this.renderOverlayOnly();
+  }
+
+  private renderDrawingsOnly(): void {
+    const rect = this.canvasViewport.getBoundingClientRect();
+    this.renderer.renderDrawings(this.drawingsCanvas, this.store.getScene(), {
+      viewport: this.viewport,
+      viewportWidth: rect.width || window.innerWidth,
+      viewportHeight: rect.height || window.innerHeight,
+      draftStroke: this.draftStroke,
+    });
   }
 
   private renderLightingOnly(): void {
@@ -1324,6 +1600,7 @@ export class EditorApp {
       hoveredSegmentId: this.hoveredSegmentId,
       hoveredLightId: this.hoveredLightId,
       hoveredImageId: this.hoveredImageId,
+      hoveredStrokeId: this.hoveredStrokeId,
       hoveredEndpoint: this.hoveredEndpoint,
       hoveredRadiusHandle: this.hoveredRadiusHandle,
       hoveredResizeHandle: this.hoveredResizeHandle,
@@ -1366,7 +1643,7 @@ export class EditorApp {
     this.selectionCard.style.display = 'flex';
 
     if (total > 1) {
-      const bulkKey = `bulk:${this.selection.imageIds.join(',')}|${this.selection.segmentIds.join(',')}|${this.selection.lightIds.join(',')}`;
+      const bulkKey = `bulk:${this.selection.imageIds.join(',')}|${this.selection.segmentIds.join(',')}|${this.selection.lightIds.join(',')}|${this.selection.strokeIds.join(',')}`;
       if (this.mountedInspectorKey !== bulkKey) {
         this.mountedInspectorKey = bulkKey;
         this.renderBulkInspector(scene);
@@ -1395,6 +1672,16 @@ export class EditorApp {
         this.mountedInspectorKey = key;
         this.renderSegmentInspector(seg);
       }
+    } else if (single.type === 'stroke') {
+      const st = scene.strokes.find((s) => s.id === single.id);
+      if (!st) return;
+      const key = `stroke:${st.id}`;
+      if (this.mountedInspectorKey === key) {
+        this.patchStrokeInspector(st);
+      } else {
+        this.mountedInspectorKey = key;
+        this.renderStrokeInspector(st);
+      }
     } else {
       const img = scene.images.find((i) => i.id === single.id);
       if (!img) return;
@@ -1408,6 +1695,68 @@ export class EditorApp {
     }
   }
 
+  private renderStrokeInspector(stroke: DrawingStroke): void {
+    const id = stroke.id;
+    const swatches = DRAW_COLORS.map(
+      (c) => `
+        <button type="button" class="swatch-btn ${stroke.color === c.hex ? 'active' : ''}" data-sel-stroke-color="${c.hex}" title="${c.name}">
+          <span class="swatch-dot" style="background:${c.hex};"></span>
+        </button>
+      `
+    ).join('');
+
+    const sizes = DRAW_SIZES.map(
+      (s) => `
+        <button type="button" class="size-btn ${Math.round(stroke.width) === s.size ? 'active' : ''}" data-sel-stroke-size="${s.size}" title="Size ${s.label}">
+          <span class="size-dot" style="width:${s.dot}px;height:${s.dot}px;"></span>
+        </button>
+      `
+    ).join('');
+
+    this.selectionCard.innerHTML = `
+      <div class="dock-header">
+        <span class="dock-title">Mark</span>
+        <div class="dock-actions">
+          <button type="button" class="icon-btn compact danger" id="btn-del-stroke" title="Delete">${ICONS.trash}</button>
+        </div>
+      </div>
+
+      <div class="prop-row" style="gap: 4px; justify-content: flex-start;">${swatches}</div>
+      <div class="prop-row">
+        <span class="prop-label">Size</span>
+        <div class="dock-actions">${sizes}</div>
+      </div>
+    `;
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-sel-stroke-color]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.updateStroke(id, { color: btn.dataset.selStrokeColor! });
+      });
+    });
+
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-sel-stroke-size]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.store.updateStroke(id, { width: Number(btn.dataset.selStrokeSize) });
+      });
+    });
+
+    this.selectionCard.querySelector('#btn-del-stroke')?.addEventListener('click', () => {
+      this.store.removeStroke(id);
+      this.selection = emptySelection();
+      this.renderSidebar(this.store.getScene());
+      this.renderOverlayOnly();
+    });
+  }
+
+  private patchStrokeInspector(stroke: DrawingStroke): void {
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-sel-stroke-color]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.selStrokeColor === stroke.color);
+    });
+    this.selectionCard.querySelectorAll<HTMLButtonElement>('[data-sel-stroke-size]').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.selStrokeSize) === Math.round(stroke.width));
+    });
+  }
+
   private renderBulkInspector(scene: SceneData): void {
     const total = selectionCount(this.selection);
     const selLights = scene.lights.filter((l) => this.selection.lightIds.includes(l.id));
@@ -1419,6 +1768,7 @@ export class EditorApp {
     if (this.selection.imageIds.length) parts.push(`${this.selection.imageIds.length} img`);
     if (this.selection.segmentIds.length) parts.push(`${this.selection.segmentIds.length} seg`);
     if (selLights.length) parts.push(`${selLights.length} light`);
+    if (this.selection.strokeIds.length) parts.push(`${this.selection.strokeIds.length} mark`);
 
     this.selectionCard.innerHTML = `
       <div class="dock-header">
@@ -1877,7 +2227,6 @@ export class EditorApp {
       return;
     }
 
-    // Display topmost layer first
     const reversed = [...scene.images].reverse();
     this.imagesListEl.innerHTML = reversed
       .map((img) => {
@@ -2005,7 +2354,13 @@ export class EditorApp {
     this.isHydrating = true;
     try {
       const cached = await this.storage.load();
-      if (cached && (cached.scene.images.length > 0 || cached.scene.segments.length > 0 || cached.scene.lights.length > 0)) {
+      if (
+        cached &&
+        (cached.scene.images.length > 0 ||
+          cached.scene.segments.length > 0 ||
+          cached.scene.lights.length > 0 ||
+          cached.scene.strokes.length > 0)
+      ) {
         this.clearImageBlobs();
         for (const item of cached.imageBlobs) {
           this.registerImageBlob(item.id, item.blob);
@@ -2073,7 +2428,6 @@ export class EditorApp {
       const file = files[i];
       try {
         const loaded = await loadImageBlobMetadata(file, file.name);
-        // Place neatly next to existing content or centered on drop coordinates
         let x = 0;
         let y = 0;
         if (dropWorld) {
@@ -2107,7 +2461,7 @@ export class EditorApp {
     }
 
     if (addedIds.length > 0) {
-      this.selection = { lightIds: [], segmentIds: [], imageIds: addedIds };
+      this.selection = { lightIds: [], segmentIds: [], imageIds: addedIds, strokeIds: [] };
       this.syncImageDom(this.store.getScene());
       this.renderCanvas();
       this.renderSidebar(this.store.getScene());
@@ -2127,7 +2481,6 @@ export class EditorApp {
       const parsed = await openSceneFromFile(file);
       const current = this.store.getScene();
 
-      // Preserve currently loaded images if the imported JSON is v1 (images: [])
       const merged: SceneData =
         parsed.images.length === 0 && current.images.length > 0
           ? {
@@ -2254,6 +2607,7 @@ export class EditorApp {
   private applyTransform(): void {
     this.worldStage.style.transform = `translate(${this.viewport.panX}px, ${this.viewport.panY}px) scale(${this.viewport.zoom})`;
     this.zoomValEl.textContent = `${Math.round(this.viewport.zoom * 100)}%`;
+    this.renderDrawingsOnly();
     this.renderLightingOnly();
 
     if (this.syncViewportToDisplay) {

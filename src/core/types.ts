@@ -53,6 +53,14 @@ export interface MapImageItem {
   locked: boolean;
 }
 
+export interface DrawingStroke {
+  id: string;
+  color: string;
+  /** Stroke thickness in world pixels */
+  width: number;
+  points: Point[];
+}
+
 export interface SceneData {
   version: 1 | 2;
   /** Legacy/primary display label */
@@ -64,6 +72,8 @@ export interface SceneData {
   images: MapImageItem[];
   segments: Segment[];
   lights: LightSource[];
+  /** Colored freehand/line marks rendered above images and beneath the darkness mask */
+  strokes: DrawingStroke[];
 }
 
 export interface ViewportTransform {
@@ -74,17 +84,19 @@ export interface ViewportTransform {
   zoom: number;
 }
 
-export type EditorTool = 'select' | 'wall' | 'door' | 'light';
+export type EditorTool = 'select' | 'wall' | 'door' | 'light' | 'draw';
 
 export type SelectionItem =
   | { type: 'light'; id: string }
   | { type: 'segment'; id: string }
-  | { type: 'image'; id: string };
+  | { type: 'image'; id: string }
+  | { type: 'stroke'; id: string };
 
 export interface MultiSelection {
   lightIds: string[];
   segmentIds: string[];
   imageIds: string[];
+  strokeIds: string[];
 }
 
 export type ResizeCorner = 'nw' | 'ne' | 'se' | 'sw';
@@ -92,6 +104,8 @@ export type ResizeCorner = 'nw' | 'ne' | 'se' | 'sw';
 export interface DisplaySyncSettings {
   syncViewport: boolean;
   viewport: ViewportTransform | null;
+  /** When true, Display B shows a crisp crosshair on any light while it is being dragged */
+  showDragCrosshair: boolean;
 }
 
 export interface SyncImagePayload {
@@ -121,6 +135,14 @@ export type SyncMessage =
   | {
       type: 'VIEWPORT_UPDATE';
       displaySync: DisplaySyncSettings;
+    }
+  | {
+      type: 'ACTIVE_DRAG_LIGHTS';
+      lightIds: string[];
+    }
+  | {
+      type: 'DRAFT_STROKE_UPDATE';
+      stroke: DrawingStroke | null;
     }
   | {
       type: 'FIT_DISPLAY';

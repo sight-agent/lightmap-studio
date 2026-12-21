@@ -9,12 +9,15 @@ import {
   isPointInRect,
   normalizeRect,
   pointToSegmentDistance,
+  pointToStrokeDistance,
   raySegmentIntersection,
   rectContainsRect,
   rectsIntersect,
   segmentIntersectsRect,
   segmentSegmentIntersection,
+  simplifyStrokePoints,
   snapPoint,
+  strokeIntersectsRect,
 } from '../src/core/geometry';
 import { createEmptyScene } from '../src/core/serialization';
 import type { Segment } from '../src/core/types';
@@ -208,5 +211,51 @@ describe('geometry', () => {
       width: 1000,
       height: 550,
     });
+  });
+
+  it('computes stroke distance, rect intersection, and point simplification accurately', () => {
+    expect(pointToStrokeDistance({ x: 5, y: 5 }, { points: [] })).toBe(Infinity);
+    expect(pointToStrokeDistance({ x: 13, y: 14 }, { points: [{ x: 10, y: 10 }] })).toBeCloseTo(5);
+
+    const polyline = {
+      points: [
+        { x: 0, y: 0 },
+        { x: 50, y: 0 },
+        { x: 50, y: 50 },
+      ],
+    };
+    expect(pointToStrokeDistance({ x: 25, y: 6 }, polyline)).toBeCloseTo(6);
+    expect(pointToStrokeDistance({ x: 58, y: 30 }, polyline)).toBeCloseTo(8);
+
+    const rect = { x: 40, y: 10, width: 30, height: 30 };
+    expect(strokeIntersectsRect(polyline, rect)).toBe(true);
+    expect(strokeIntersectsRect({ points: [{ x: 55, y: 25 }] }, rect)).toBe(true);
+    expect(
+      strokeIntersectsRect(
+        {
+          points: [
+            { x: 0, y: 0 },
+            { x: 10, y: 10 },
+          ],
+        },
+        rect
+      )
+    ).toBe(false);
+
+    // Simplification drops tightly clustered micro-jitter while keeping start & end
+    const dense = [
+      { x: 0, y: 0 },
+      { x: 0.4, y: 0.3 },
+      { x: 0.8, y: 0.4 },
+      { x: 5, y: 0 },
+      { x: 5.2, y: 0.1 },
+      { x: 12, y: 10 },
+    ];
+    const simplified = simplifyStrokePoints(dense, 2.0);
+    expect(simplified).toEqual([
+      { x: 0, y: 0 },
+      { x: 5, y: 0 },
+      { x: 12, y: 10 },
+    ]);
   });
 });

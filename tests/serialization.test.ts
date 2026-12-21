@@ -23,11 +23,31 @@ describe('scene serialization', () => {
       locked: true,
     });
 
+    demo.strokes.push({
+      id: 'st-1',
+      color: '#ef4444',
+      width: 6,
+      points: [
+        { x: 120.456, y: 200.123 },
+        { x: 240, y: 250 },
+      ],
+    });
+
     const json = serializeScene(demo);
     const parsed = deserializeScene(json);
 
     expect(parsed.version).toBe(2);
     expect(parsed.images).toHaveLength(2);
+    expect(parsed.strokes).toHaveLength(1);
+    expect(parsed.strokes[0]).toEqual({
+      id: 'st-1',
+      color: '#ef4444',
+      width: 6,
+      points: [
+        { x: 120.46, y: 200.12 },
+        { x: 240, y: 250 },
+      ],
+    });
     expect(parsed.images[1]).toMatchObject({
       id: 'img-2',
       name: 'wing.png',
@@ -64,6 +84,7 @@ describe('scene serialization', () => {
     const parsed = deserializeScene(v1Json);
     expect(parsed.version).toBe(2);
     expect(parsed.images).toEqual([]);
+    expect(parsed.strokes).toEqual([]);
     expect(parsed.segments).toHaveLength(1);
     expect(parsed.lights).toHaveLength(1);
   });
@@ -99,6 +120,15 @@ describe('scene serialization', () => {
         JSON.stringify({
           segments: [],
           lights: [{ id: 'l1', x: 10, y: 10, radius: -50 }],
+        })
+      )
+    ).toThrow(SceneSerializationError);
+    expect(() =>
+      deserializeScene(
+        JSON.stringify({
+          segments: [],
+          lights: [],
+          strokes: [{ id: 'st1', color: '#ef4444', width: 4, points: [] }],
         })
       )
     ).toThrow(SceneSerializationError);

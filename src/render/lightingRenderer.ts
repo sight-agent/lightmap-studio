@@ -2,6 +2,7 @@ import { getImageCornerPositions } from '../core/geometry';
 import { getSingleSelectedItem } from '../core/selection';
 import { computeVisibilityPolygon } from '../core/visibility';
 import type {
+  DrawingStroke,
   MultiSelection,
   Point,
   Rect,
@@ -20,11 +21,27 @@ export interface LightingRenderOptions {
   clipToImages?: boolean;
 }
 
+export interface DrawingsRenderOptions {
+  viewport: ViewportTransform;
+  viewportWidth: number;
+  viewportHeight: number;
+  draftStroke?: DrawingStroke | null;
+}
+
+export interface DisplayDragIndicatorOptions {
+  lightIds: readonly string[];
+  alpha: number;
+  viewport: ViewportTransform;
+  viewportWidth: number;
+  viewportHeight: number;
+}
+
 export interface EditorOverlayState {
   selection: MultiSelection;
   hoveredSegmentId: string | null;
   hoveredLightId: string | null;
   hoveredImageId: string | null;
+  hoveredStrokeId: string | null;
   hoveredEndpoint: { segmentId: string; end: 'start' | 'end' } | null;
   hoveredRadiusHandle: boolean;
   hoveredResizeHandle: { imageId: string; corner: ResizeCorner } | null;
@@ -171,6 +188,136 @@ export class LightingRenderer {
   }
 
   /**
+   * Renders colored freehand/line marks in crisp HiDPI viewport screen-space,
+   * layered above the map images and beneath the lighting/darkness mask.
+   */
+  renderDrawings(
+    drawingsCanvas: HTMLCanvasElement,
+    scene: SceneData,
+    options: DrawingsRenderOptions
+  ): void {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = Math.max(1, Math.round(options.viewportWidth));
+    const cssH = Math.max(1, Math.round(options.viewportHeight));
+    const bufW = Math.round(cssW * dpr);
+    const bufH = Math.round(cssH * dpr);
+
+    if (drawingsCanvas.width !== bufW || drawingsCanvas.height !== bufH) {
+      drawingsCanvas.width = bufW;
+      drawingsCanvas.height = bufH;
+    }
+
+    const ctx = drawingsCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const allStrokes: readonly DrawingStroke[] = options.draftStroke
+      ? [...scene.strokes, options.draftStroke]
+      : scene.strokes;
+
+    if (allStrokes.length === 0) {
+      ctx.restore();
+      return;
+    }
+
+    const { panX, panY, zoom } = options.viewport;
+    ctx.translate(cssW / 2 + panX, cssH / 2 + panY);
+    ctx.scale(zoom, zoom);
+
+    for (const stroke of allStrokes) {
+      drawStrokePath(ctx, stroke, stroke.color, stroke.width);
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders a crisp targeting crosshair on Screen B ONLY over lights actively being dragged,
+   * making it effortless to center lights on physical miniatures or exact tiles.
+   */
+  renderDisplayDragIndicators(
+    indicatorCanvas: HTMLCanvasElement,
+    scene: SceneData,
+    options: DisplayDragIndicatorOptions
+  ): void {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = Math.max(1, Math.round(options.viewportWidth));
+    const cssH = Math.max(1, Math.round(options.viewportHeight));
+    const bufW = Math.round(cssW * dpr);
+    const bufH = Math.round(cssH * dpr);
+
+    if (indicatorCanvas.width !== bufW || indicatorCanvas.height !== bufH) {
+      indicatorCanvas.width = bufW;
+      indicatorCanvas.height = bufH;
+    }
+
+    const ctx = indicatorCanvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    if (options.lightIds.length === 0 || options.alpha <= 0.01) {
+      ctx.restore();
+      return;
+    }
+
+    const idSet = new Set(options.lightIds);
+    const { panX, panY, zoom } = options.viewport;
+    ctx.globalAlpha = Math.max(0, Math.min(1, options.alpha));
+
+    for (const light of scene.lights) {
+      if (!idSet.has(light.id)) continue;
+      const lx = cssW / 2 + panX + light.x * zoom;
+      const ly = cssH / 2 + panY + light.y * zoom;
+
+      const drawCross = (strokeStyle: string, lineWidth: number) => {
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = 'round';
+
+        // Outer target ring
+        ctx.beginPath();
+        ctx.arc(lx, ly, 15, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 4 cardinal crosshair ticks leaving a clear center window
+        ctx.beginPath();
+        ctx.moveTo(lx - 24, ly);
+        ctx.lineTo(lx - 7, ly);
+        ctx.moveTo(lx + 7, ly);
+        ctx.lineTo(lx + 24, ly);
+        ctx.moveTo(lx, ly - 24);
+        ctx.lineTo(lx, ly - 7);
+        ctx.moveTo(lx, ly + 7);
+        ctx.lineTo(lx, ly + 24);
+        ctx.stroke();
+      };
+
+      // High-contrast dark halo + crisp warm-white crosshair
+      drawCross('rgba(0, 0, 0, 0.78)', 4);
+      drawCross('#fef08a', 1.75);
+
+      // Exact center pinpoint
+      ctx.fillStyle = '#000000';
+      ctx.beginPath();
+      ctx.arc(lx, ly, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(lx, ly, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  /**
    * Renders crisp HiDPI screen-space editor overlays across the entire viewport:
    * image selection frames & corner resize handles, walls, doors, light markers,
    * draft lines, snap rings, and the marquee multi-selection rectangle.
@@ -205,7 +352,26 @@ export class LightingRenderer {
     const selectedImages = new Set(state.selection.imageIds);
     const selectedSegments = new Set(state.selection.segmentIds);
     const selectedLights = new Set(state.selection.lightIds);
+    const selectedStrokes = new Set(state.selection.strokeIds);
     const singleSelected = getSingleSelectedItem(state.selection);
+
+    // 0. Selected / hovered drawing stroke highlights
+    for (const stroke of scene.strokes) {
+      const isSelected = selectedStrokes.has(stroke.id);
+      const isHovered = state.hoveredStrokeId === stroke.id;
+      if (!isSelected && !isHovered) continue;
+      ctx.save();
+      ctx.translate(cssW / 2 + panX, cssH / 2 + panY);
+      ctx.scale(zoom, zoom);
+      drawStrokePath(
+        ctx,
+        stroke,
+        isSelected ? 'rgba(255, 255, 255, 0.85)' : 'rgba(255, 255, 255, 0.4)',
+        stroke.width + 4 / Math.max(0.25, zoom)
+      );
+      drawStrokePath(ctx, stroke, stroke.color, stroke.width);
+      ctx.restore();
+    }
 
     // 1. Image selection frames & 4-corner resize handles
     for (const img of scene.images) {
@@ -469,4 +635,47 @@ export class LightingRenderer {
 
     ctx.restore();
   }
+}
+
+function drawStrokePath(
+  ctx: CanvasRenderingContext2D,
+  stroke: DrawingStroke,
+  color: string,
+  width: number
+): void {
+  const pts = stroke.points;
+  if (pts.length === 0) return;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  if (pts.length === 1) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(pts[0].x, pts[0].y, Math.max(1.5, width / 2), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+
+  if (pts.length === 2) {
+    ctx.lineTo(pts[1].x, pts[1].y);
+  } else {
+    for (let i = 1; i < pts.length - 1; i++) {
+      const midX = (pts[i].x + pts[i + 1].x) / 2;
+      const midY = (pts[i].y + pts[i + 1].y) / 2;
+      ctx.quadraticCurveTo(pts[i].x, pts[i].y, midX, midY);
+    }
+    const last = pts[pts.length - 1];
+    ctx.lineTo(last.x, last.y);
+  }
+
+  ctx.stroke();
+  ctx.restore();
 }

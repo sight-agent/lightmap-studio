@@ -1,5 +1,6 @@
 import type {
   DisplaySyncSettings,
+  DrawingStroke,
   SceneData,
   SyncImagePayload,
   SyncMessage,
@@ -70,6 +71,20 @@ export class WindowSyncChannel {
     this.send({
       type: 'VIEWPORT_UPDATE',
       displaySync,
+    });
+  }
+
+  sendActiveDragLights(lightIds: string[]): void {
+    this.send({
+      type: 'ACTIVE_DRAG_LIGHTS',
+      lightIds,
+    });
+  }
+
+  sendDraftStrokeUpdate(stroke: DrawingStroke | null): void {
+    this.send({
+      type: 'DRAFT_STROKE_UPDATE',
+      stroke,
     });
   }
 

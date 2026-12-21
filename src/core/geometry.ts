@@ -1,4 +1,12 @@
-import type { MapImageItem, Point, Rect, ResizeCorner, SceneData, Segment } from './types';
+import type {
+  DrawingStroke,
+  MapImageItem,
+  Point,
+  Rect,
+  ResizeCorner,
+  SceneData,
+  Segment,
+} from './types';
 
 export const EPSILON = 1e-7;
 
@@ -245,6 +253,67 @@ export function pointToSegmentDistance(
   seg: Pick<Segment, 'x1' | 'y1' | 'x2' | 'y2'>
 ): number {
   return closestPointOnSegment(p, { x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 }).distance;
+}
+
+/**
+ * Shortest distance from point `p` to a polyline stroke.
+ */
+export function pointToStrokeDistance(
+  p: Point,
+  stroke: Pick<DrawingStroke, 'points'>
+): number {
+  const pts = stroke.points;
+  if (pts.length === 0) return Infinity;
+  if (pts.length === 1) return distance(p, pts[0]);
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const d = closestPointOnSegment(p, pts[i], pts[i + 1]).distance;
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/**
+ * Tests whether any segment (or single dot) of a drawing stroke intersects an axis-aligned rect.
+ */
+export function strokeIntersectsRect(
+  stroke: Pick<DrawingStroke, 'points'>,
+  rect: Rect
+): boolean {
+  const pts = stroke.points;
+  if (pts.length === 0) return false;
+  if (pts.length === 1) return isPointInRect(pts[0], rect);
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (
+      segmentIntersectsRect(
+        { x1: pts[i].x, y1: pts[i].y, x2: pts[i + 1].x, y2: pts[i + 1].y },
+        rect
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Lightweight distance-based point thinning to keep freehand strokes smooth and compact.
+ */
+export function simplifyStrokePoints(points: readonly Point[], minSpacing = 2.0): Point[] {
+  if (points.length <= 2) return points.map((p) => ({ x: p.x, y: p.y }));
+  const out: Point[] = [{ x: points[0].x, y: points[0].y }];
+  const minSq = minSpacing * minSpacing;
+  for (let i = 1; i < points.length - 1; i++) {
+    const last = out[out.length - 1];
+    if (distanceSq(last, points[i]) >= minSq) {
+      out.push({ x: points[i].x, y: points[i].y });
+    }
+  }
+  const end = points[points.length - 1];
+  if (distanceSq(out[out.length - 1], end) > 0.25) {
+    out.push({ x: end.x, y: end.y });
+  }
+  return out;
 }
 
 /**

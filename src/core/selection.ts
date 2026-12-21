@@ -3,10 +3,13 @@ import {
   getImageCornerPositions,
   isPointInRect,
   pointToSegmentDistance,
+  pointToStrokeDistance,
   rectContainsRect,
   segmentIntersectsRect,
+  strokeIntersectsRect,
 } from './geometry';
 import type {
+  DrawingStroke,
   MapImageItem,
   MultiSelection,
   Point,
@@ -18,19 +21,25 @@ import type {
 } from './types';
 
 export function emptySelection(): MultiSelection {
-  return { lightIds: [], segmentIds: [], imageIds: [] };
+  return { lightIds: [], segmentIds: [], imageIds: [], strokeIds: [] };
 }
 
 export function singleSelection(item: SelectionItem): MultiSelection {
   const sel = emptySelection();
   if (item.type === 'light') sel.lightIds.push(item.id);
   else if (item.type === 'segment') sel.segmentIds.push(item.id);
-  else sel.imageIds.push(item.id);
+  else if (item.type === 'image') sel.imageIds.push(item.id);
+  else sel.strokeIds.push(item.id);
   return sel;
 }
 
 export function selectionCount(sel: MultiSelection): number {
-  return sel.lightIds.length + sel.segmentIds.length + sel.imageIds.length;
+  return (
+    sel.lightIds.length +
+    sel.segmentIds.length +
+    sel.imageIds.length +
+    sel.strokeIds.length
+  );
 }
 
 export function isSelectionEmpty(sel: MultiSelection): boolean {
@@ -42,13 +51,15 @@ export function getSingleSelectedItem(sel: MultiSelection): SelectionItem | null
   if (sel.lightIds.length === 1) return { type: 'light', id: sel.lightIds[0] };
   if (sel.segmentIds.length === 1) return { type: 'segment', id: sel.segmentIds[0] };
   if (sel.imageIds.length === 1) return { type: 'image', id: sel.imageIds[0] };
+  if (sel.strokeIds.length === 1) return { type: 'stroke', id: sel.strokeIds[0] };
   return null;
 }
 
 export function isItemSelected(sel: MultiSelection, item: SelectionItem): boolean {
   if (item.type === 'light') return sel.lightIds.includes(item.id);
   if (item.type === 'segment') return sel.segmentIds.includes(item.id);
-  return sel.imageIds.includes(item.id);
+  if (item.type === 'image') return sel.imageIds.includes(item.id);
+  return sel.strokeIds.includes(item.id);
 }
 
 export function toggleItemInSelection(sel: MultiSelection, item: SelectionItem): MultiSelection {
@@ -68,10 +79,17 @@ export function toggleItemInSelection(sel: MultiSelection, item: SelectionItem):
         : [...sel.segmentIds, item.id],
     };
   }
-  const exists = sel.imageIds.includes(item.id);
+  if (item.type === 'image') {
+    const exists = sel.imageIds.includes(item.id);
+    return {
+      ...sel,
+      imageIds: exists ? sel.imageIds.filter((id) => id !== item.id) : [...sel.imageIds, item.id],
+    };
+  }
+  const exists = sel.strokeIds.includes(item.id);
   return {
     ...sel,
-    imageIds: exists ? sel.imageIds.filter((id) => id !== item.id) : [...sel.imageIds, item.id],
+    strokeIds: exists ? sel.strokeIds.filter((id) => id !== item.id) : [...sel.strokeIds, item.id],
   };
 }
 
@@ -80,20 +98,20 @@ export function mergeSelections(a: MultiSelection, b: MultiSelection): MultiSele
     lightIds: Array.from(new Set([...a.lightIds, ...b.lightIds])),
     segmentIds: Array.from(new Set([...a.segmentIds, ...b.segmentIds])),
     imageIds: Array.from(new Set([...a.imageIds, ...b.imageIds])),
+    strokeIds: Array.from(new Set([...a.strokeIds, ...b.strokeIds])),
   };
 }
 
-/**
- * Removes any stale IDs that no longer exist in `scene`.
- */
 export function pruneSelection(sel: MultiSelection, scene: SceneData): MultiSelection {
   const lightSet = new Set(scene.lights.map((l) => l.id));
   const segSet = new Set(scene.segments.map((s) => s.id));
   const imgSet = new Set(scene.images.map((i) => i.id));
+  const strokeSet = new Set(scene.strokes.map((st) => st.id));
   return {
     lightIds: sel.lightIds.filter((id) => lightSet.has(id)),
     segmentIds: sel.segmentIds.filter((id) => segSet.has(id)),
     imageIds: sel.imageIds.filter((id) => imgSet.has(id)),
+    strokeIds: sel.strokeIds.filter((id) => strokeSet.has(id)),
   };
 }
 
@@ -101,9 +119,8 @@ export function pruneSelection(sel: MultiSelection, scene: SceneData): MultiSele
  * Computes which scene objects fall inside a marquee selection rectangle:
  * - Lights whose center is inside `marqueeRect`
  * - Segments (walls & doors) intersecting or inside `marqueeRect`
+ * - Drawing strokes intersecting or inside `marqueeRect`
  * - Unlocked images whose bounding box is fully enclosed by `marqueeRect`
- *   (so dragging a marquee box *over* a large background image selects the lights/walls
- *    on top of it without accidentally grabbing the background map!)
  */
 export function computeMarqueeSelection(
   scene: SceneData,
@@ -118,6 +135,10 @@ export function computeMarqueeSelection(
     .filter((s) => segmentIntersectsRect(s, marqueeRect))
     .map((s) => s.id);
 
+  const strokeIds = scene.strokes
+    .filter((st) => strokeIntersectsRect(st, marqueeRect))
+    .map((st) => st.id);
+
   const imageIds = scene.images
     .filter(
       (img) =>
@@ -131,7 +152,7 @@ export function computeMarqueeSelection(
     )
     .map((img) => img.id);
 
-  const found: MultiSelection = { lightIds, segmentIds, imageIds };
+  const found: MultiSelection = { lightIds, segmentIds, imageIds, strokeIds };
   return existingSelection ? mergeSelections(existingSelection, found) : found;
 }
 
@@ -141,6 +162,7 @@ export interface HitTestResult {
   lightId: string | null;
   endpoint: { segmentId: string; end: 'start' | 'end' } | null;
   segment: Segment | null;
+  stroke: DrawingStroke | null;
   image: MapImageItem | null;
 }
 
@@ -150,8 +172,9 @@ export interface HitTestResult {
  * 2. Selected single-light radius handle
  * 3. Light centers
  * 4. Segment endpoints
- * 5. Segment bodies (doors slightly prioritized over overlapping walls)
- * 6. Topmost unlocked image under cursor
+ * 5. Segment bodies (doors slightly prioritized)
+ * 6. Drawing strokes (topmost first)
+ * 7. Topmost unlocked image under cursor
  */
 export function hitTestScene(
   scene: SceneData,
@@ -166,10 +189,11 @@ export function hitTestScene(
     lightId: null,
     endpoint: null,
     segment: null,
+    stroke: null,
     image: null,
   };
 
-  // 1. Corner resize handles on selected unlocked images (topmost first)
+  // 1. Corner resize handles on selected unlocked images
   if (selection.imageIds.length > 0) {
     const handleRadius = 11 * invZ;
     for (let i = scene.images.length - 1; i >= 0; i--) {
@@ -205,7 +229,7 @@ export function hitTestScene(
     }
   }
 
-  // 4. Segment endpoints (prioritize currently selected segments)
+  // 4. Segment endpoints
   const epRadius = 10 * invZ;
   const orderedSegments = [...scene.segments].sort((a, b) => {
     const aSel = selection.segmentIds.includes(a.id) ? -1 : 0;
@@ -237,7 +261,16 @@ export function hitTestScene(
     return { ...empty, segment: bestSeg };
   }
 
-  // 6. Topmost unlocked image under cursor
+  // 6. Drawing strokes (topmost first)
+  for (let i = scene.strokes.length - 1; i >= 0; i--) {
+    const st = scene.strokes[i];
+    const hitTol = Math.max(9 * invZ, st.width * 0.6 + 4 * invZ);
+    if (pointToStrokeDistance(world, st) <= hitTol) {
+      return { ...empty, stroke: st };
+    }
+  }
+
+  // 7. Topmost unlocked image
   for (let i = scene.images.length - 1; i >= 0; i--) {
     const img = scene.images[i];
     if (img.locked) continue;
@@ -254,4 +287,23 @@ export function hitTestScene(
   }
 
   return empty;
+}
+
+/**
+ * Finds the topmost drawing stroke within eraser tolerance of `world`.
+ */
+export function hitTestStroke(
+  strokes: readonly DrawingStroke[],
+  world: Point,
+  zoom: number
+): DrawingStroke | null {
+  const invZ = 1 / Math.max(0.15, zoom);
+  for (let i = strokes.length - 1; i >= 0; i--) {
+    const st = strokes[i];
+    const hitTol = Math.max(12 * invZ, st.width * 0.75 + 6 * invZ);
+    if (pointToStrokeDistance(world, st) <= hitTol) {
+      return st;
+    }
+  }
+  return null;
 }

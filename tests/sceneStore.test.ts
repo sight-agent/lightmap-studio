@@ -135,6 +135,7 @@ describe('SceneStore', () => {
       lightIds: [light.id],
       segmentIds: [wall.id, door.id],
       imageIds: [imgUnlocked.id, imgLocked.id],
+      strokeIds: [],
     };
 
     store.moveSelection(sel, 50, -15);
@@ -174,6 +175,7 @@ describe('SceneStore', () => {
       lightIds: [l1.id, l2.id],
       segmentIds: [d1.id],
       imageIds: [],
+      strokeIds: [],
     });
     expect(removedCount).toBe(3);
     expect(store.getScene().lights).toHaveLength(0);
@@ -183,5 +185,52 @@ describe('SceneStore', () => {
     expect(store.undo()).toBe(true);
     expect(store.getScene().lights).toHaveLength(2);
     expect(store.getScene().segments).toHaveLength(2);
+  });
+
+  it('supports adding, recoloring, bulk-moving, erasing, and clearing colored strokes with undo/redo', () => {
+    const store = new SceneStore();
+
+    const s1 = store.addStroke(
+      [
+        { x: 10, y: 20 },
+        { x: 60, y: 70 },
+      ],
+      '#ef4444',
+      6
+    );
+    const s2 = store.addStroke([{ x: 200, y: 200 }], '#38bdf8', 12);
+
+    expect(s1).not.toBeNull();
+    expect(s2).not.toBeNull();
+    expect(store.getScene().strokes).toHaveLength(2);
+
+    // Update color & width (clamped to max 48)
+    store.updateStroke(s1!.id, { color: '#22c55e', width: 99 });
+    expect(store.getScene().strokes[0]).toMatchObject({ color: '#22c55e', width: 48 });
+
+    // Bulk move shifts every point of the selected stroke
+    store.moveSelection(
+      { lightIds: [], segmentIds: [], imageIds: [], strokeIds: [s1!.id] },
+      15,
+      -5
+    );
+    expect(store.getScene().strokes[0].points).toEqual([
+      { x: 25, y: 15 },
+      { x: 75, y: 65 },
+    ]);
+
+    // Undo reverts move
+    expect(store.undo()).toBe(true);
+    expect(store.getScene().strokes[0].points[0]).toEqual({ x: 10, y: 20 });
+
+    // Erase one stroke
+    expect(store.removeStroke(s1!.id)).toBe(true);
+    expect(store.getScene().strokes).toHaveLength(1);
+
+    // Clear remaining strokes and undo
+    expect(store.clearStrokes()).toBe(true);
+    expect(store.getScene().strokes).toHaveLength(0);
+    expect(store.undo()).toBe(true);
+    expect(store.getScene().strokes).toHaveLength(1);
   });
 });

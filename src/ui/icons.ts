@@ -14,6 +14,8 @@ export const ICONS = {
   wall: svg('<path d="M4 19 19 4"/><circle cx="4" cy="19" r="1.5" fill="currentColor"/><circle cx="19" cy="4" r="1.5" fill="currentColor"/>', 15),
   door: svg('<path d="M4 20h16"/><path d="M6 20V5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v15"/><circle cx="13" cy="12" r="0.8" fill="currentColor"/>', 15),
   light: svg('<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>', 15),
+  pen: svg('<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>', 14),
+  eraser: svg('<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>', 14),
 
   // Drawing option toggles
   chain: svg('<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>', 14),

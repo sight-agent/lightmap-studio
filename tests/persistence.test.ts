@@ -23,6 +23,15 @@ describe('workspace cache persistence', () => {
     });
     scene.lights[0].radius = 450;
     scene.segments.find((s) => s.id === 'd-vault')!.open = true;
+    scene.strokes.push({
+      id: 'mark-1',
+      color: '#22c55e',
+      width: 6,
+      points: [
+        { x: 250, y: 310 },
+        { x: 290, y: 350 },
+      ],
+    });
 
     const gifBlob = generateDemoAnimatedGifBlob();
     const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
@@ -41,6 +50,8 @@ describe('workspace cache persistence', () => {
     expect(restored!.scene.images).toHaveLength(2);
     expect(restored!.scene.lights[0].radius).toBe(450);
     expect(restored!.scene.segments.find((s) => s.id === 'd-vault')?.open).toBe(true);
+    expect(restored!.scene.strokes).toHaveLength(1);
+    expect(restored!.scene.strokes[0].color).toBe('#22c55e');
     expect(restored!.imageBlobs).toHaveLength(2);
     expect(restored!.imageBlobs[0].blob.size).toBe(gifBlob.size);
     expect(restored!.imageBlobs[1].blob.size).toBe(4);

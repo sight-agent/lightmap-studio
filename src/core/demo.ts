@@ -121,6 +121,7 @@ export function createDemoScene(): SceneData {
         label: 'Pool Light',
       },
     ],
+    strokes: [],
   };
 }
 

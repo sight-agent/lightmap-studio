@@ -1,6 +1,7 @@
 import { computeSceneImageBounds } from './geometry';
 import { createEmptyScene } from './serialization';
 import type {
+  DrawingStroke,
   LightSource,
   MapImageItem,
   MultiSelection,
@@ -26,6 +27,10 @@ function cloneScene(scene: SceneData): SceneData {
     images: scene.images.map((img) => ({ ...img })),
     segments: scene.segments.map((s) => ({ ...s })),
     lights: scene.lights.map((l) => ({ ...l })),
+    strokes: (scene.strokes ?? []).map((st) => ({
+      ...st,
+      points: st.points.map((p) => ({ x: p.x, y: p.y })),
+    })),
   };
 }
 
@@ -93,9 +98,6 @@ export class SceneStore {
     this.redoStack = [];
   }
 
-  /**
-   * Call before starting a continuous drag gesture so the entire drag becomes a single Undo step.
-   */
   beginTransaction(): void {
     this.pushUndoSnapshot();
   }
@@ -391,11 +393,86 @@ export class SceneStore {
     return true;
   }
 
+  // ==================== COLORED MARKS / DRAWING STROKES ====================
+
+  addStroke(
+    points: readonly Point[],
+    color: string,
+    width: number,
+    options: { id?: string; recordHistory?: boolean } = { recordHistory: true }
+  ): DrawingStroke | null {
+    if (points.length === 0) return null;
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+    const stroke: DrawingStroke = {
+      id: options.id ?? nextId('stroke'),
+      color,
+      width: Math.max(1, Math.min(48, width)),
+      points: points.map((p) => ({ x: p.x, y: p.y })),
+    };
+    this.scene = {
+      ...this.scene,
+      strokes: [...this.scene.strokes, stroke],
+    };
+    this.dirty = true;
+    this.emit();
+    return stroke;
+  }
+
+  updateStroke(
+    id: string,
+    patch: Partial<Pick<DrawingStroke, 'color' | 'width'>>,
+    options: { recordHistory?: boolean } = { recordHistory: true }
+  ): DrawingStroke | null {
+    const idx = this.scene.strokes.findIndex((st) => st.id === id);
+    if (idx === -1) return null;
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+    const cur = this.scene.strokes[idx];
+    const updated: DrawingStroke = {
+      ...cur,
+      color: patch.color ?? cur.color,
+      width:
+        patch.width !== undefined ? Math.max(1, Math.min(48, patch.width)) : cur.width,
+    };
+    const nextStrokes = this.scene.strokes.slice();
+    nextStrokes[idx] = updated;
+    this.scene = { ...this.scene, strokes: nextStrokes };
+    this.dirty = true;
+    this.emit();
+    return updated;
+  }
+
+  removeStroke(
+    id: string,
+    options: { recordHistory?: boolean } = { recordHistory: true }
+  ): boolean {
+    if (!this.scene.strokes.some((st) => st.id === id)) return false;
+    if (options.recordHistory !== false) {
+      this.pushUndoSnapshot();
+    }
+    this.scene = {
+      ...this.scene,
+      strokes: this.scene.strokes.filter((st) => st.id !== id),
+    };
+    this.dirty = true;
+    this.emit();
+    return true;
+  }
+
+  clearStrokes(): boolean {
+    if (this.scene.strokes.length === 0) return false;
+    this.pushUndoSnapshot();
+    this.scene = { ...this.scene, strokes: [] };
+    this.dirty = true;
+    this.emit();
+    return true;
+  }
+
   // ==================== BULK / MULTI-SELECTION ACTIONS ====================
 
-  /**
-   * Moves all selected lights, segments, and unlocked images by `(dx, dy)` in a single atomic update.
-   */
   moveSelection(
     selection: MultiSelection,
     dx: number,
@@ -405,8 +482,16 @@ export class SceneStore {
     const lightSet = new Set(selection.lightIds);
     const segSet = new Set(selection.segmentIds);
     const imgSet = new Set(selection.imageIds);
+    const strokeSet = new Set(selection.strokeIds);
 
-    if (lightSet.size === 0 && segSet.size === 0 && imgSet.size === 0) return false;
+    if (
+      lightSet.size === 0 &&
+      segSet.size === 0 &&
+      imgSet.size === 0 &&
+      strokeSet.size === 0
+    ) {
+      return false;
+    }
     if (dx === 0 && dy === 0) return false;
 
     if (options.recordHistory !== false) {
@@ -424,32 +509,41 @@ export class SceneStore {
     const nextImages = this.scene.images.map((img) =>
       imgSet.has(img.id) && !img.locked ? { ...img, x: img.x + dx, y: img.y + dy } : img
     );
+    const nextStrokes = this.scene.strokes.map((st) =>
+      strokeSet.has(st.id)
+        ? { ...st, points: st.points.map((p) => ({ x: p.x + dx, y: p.y + dy })) }
+        : st
+    );
 
     this.scene = syncDerivedDimensions({
       ...this.scene,
       lights: nextLights,
       segments: nextSegments,
       images: nextImages,
+      strokes: nextStrokes,
     });
     this.dirty = true;
     this.emit();
     return true;
   }
 
-  /**
-   * Deletes all selected lights, segments, and images in a single Undo step.
-   */
   removeSelection(selection: MultiSelection): number {
     const lightSet = new Set(selection.lightIds);
     const segSet = new Set(selection.segmentIds);
     const imgSet = new Set(selection.imageIds);
+    const strokeSet = new Set(selection.strokeIds);
 
     const before =
-      this.scene.lights.length + this.scene.segments.length + this.scene.images.length;
+      this.scene.lights.length +
+      this.scene.segments.length +
+      this.scene.images.length +
+      this.scene.strokes.length;
     const nextLights = this.scene.lights.filter((l) => !lightSet.has(l.id));
     const nextSegments = this.scene.segments.filter((s) => !segSet.has(s.id));
     const nextImages = this.scene.images.filter((img) => !imgSet.has(img.id));
-    const after = nextLights.length + nextSegments.length + nextImages.length;
+    const nextStrokes = this.scene.strokes.filter((st) => !strokeSet.has(st.id));
+    const after =
+      nextLights.length + nextSegments.length + nextImages.length + nextStrokes.length;
 
     const removed = before - after;
     if (removed === 0) return 0;
@@ -460,13 +554,17 @@ export class SceneStore {
       lights: nextLights,
       segments: nextSegments,
       images: nextImages,
+      strokes: nextStrokes,
     });
     this.dirty = true;
     this.emit();
     return removed;
   }
 
-  setLightsPatchBulk(lightIds: readonly string[], patch: Partial<Pick<LightSource, 'enabled' | 'gradient'>>): void {
+  setLightsPatchBulk(
+    lightIds: readonly string[],
+    patch: Partial<Pick<LightSource, 'enabled' | 'gradient'>>
+  ): void {
     const idSet = new Set(lightIds);
     if (idSet.size === 0) return;
     this.pushUndoSnapshot();
@@ -498,6 +596,7 @@ export class SceneStore {
       ...this.scene,
       segments: [],
       lights: [],
+      strokes: [],
       images: options.includeImages ? [] : this.scene.images,
     });
     this.dirty = true;

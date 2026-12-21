@@ -1,4 +1,4 @@
-import type { LightSource, MapImageItem, SceneData, Segment } from './types';
+import type { DrawingStroke, LightSource, MapImageItem, Point, SceneData, Segment } from './types';
 
 export class SceneSerializationError extends Error {
   constructor(message: string) {
@@ -20,6 +20,7 @@ export function createEmptyScene(
     images: [],
     segments: [],
     lights: [],
+    strokes: [],
   };
 }
 
@@ -61,6 +62,12 @@ export function serializeScene(scene: SceneData): string {
       intensity: clamp(Number.isFinite(l.intensity) ? l.intensity : 1, 0.1, 1),
       ...(l.label ? { label: l.label } : {}),
     })),
+    strokes: (scene.strokes ?? []).map((st) => ({
+      id: st.id,
+      color: st.color,
+      width: clamp(Number.isFinite(st.width) ? st.width : 4, 1, 48),
+      points: st.points.map((p) => ({ x: roundCoord(p.x), y: roundCoord(p.y) })),
+    })),
   };
   return JSON.stringify(clean, null, 2);
 }
@@ -94,12 +101,18 @@ export function deserializeScene(rawJson: string): SceneData {
   if (obj.images !== undefined && !Array.isArray(obj.images)) {
     throw new SceneSerializationError('Invalid "images" array.');
   }
+  if (obj.strokes !== undefined && !Array.isArray(obj.strokes)) {
+    throw new SceneSerializationError('Invalid "strokes" array.');
+  }
 
   const images: MapImageItem[] = Array.isArray(obj.images)
     ? obj.images.map((item, idx) => validateImage(item, idx))
     : [];
   const segments: Segment[] = obj.segments.map((item, idx) => validateSegment(item, idx));
   const lights: LightSource[] = obj.lights.map((item, idx) => validateLight(item, idx));
+  const strokes: DrawingStroke[] = Array.isArray(obj.strokes)
+    ? obj.strokes.map((item, idx) => validateStroke(item, idx))
+    : [];
 
   const imageWidth =
     typeof obj.imageWidth === 'number' && Number.isFinite(obj.imageWidth) && obj.imageWidth > 0
@@ -118,6 +131,7 @@ export function deserializeScene(rawJson: string): SceneData {
     images,
     segments,
     lights,
+    strokes,
   };
 }
 
@@ -211,6 +225,39 @@ function validateLight(item: unknown, idx: number): LightSource {
         ? clamp(l.intensity, 0.1, 1)
         : 1,
     ...(typeof l.label === 'string' && l.label.trim() ? { label: l.label.trim() } : {}),
+  };
+}
+
+function validateStroke(item: unknown, idx: number): DrawingStroke {
+  if (!item || typeof item !== 'object') {
+    throw new SceneSerializationError(`Invalid stroke #${idx}.`);
+  }
+  const st = item as Record<string, unknown>;
+  if (!Array.isArray(st.points) || st.points.length === 0) {
+    throw new SceneSerializationError(`Stroke #${idx} must contain at least one point.`);
+  }
+  const points: Point[] = st.points.map((pt, pIdx) => {
+    if (!pt || typeof pt !== 'object') {
+      throw new SceneSerializationError(`Invalid point at strokes[${idx}].points[${pIdx}].`);
+    }
+    const p = pt as Record<string, unknown>;
+    return {
+      x: requireFiniteNumber(p.x, `strokes[${idx}].points[${pIdx}].x`),
+      y: requireFiniteNumber(p.y, `strokes[${idx}].points[${pIdx}].y`),
+    };
+  });
+  const width =
+    typeof st.width === 'number' && Number.isFinite(st.width) && st.width > 0
+      ? clamp(st.width, 1, 48)
+      : 4;
+  const color =
+    typeof st.color === 'string' && st.color.trim().length > 0 ? st.color.trim() : '#ef4444';
+
+  return {
+    id: typeof st.id === 'string' && st.id.trim().length > 0 ? st.id : `stroke-${idx + 1}`,
+    color,
+    width,
+    points,
   };
 }
 
