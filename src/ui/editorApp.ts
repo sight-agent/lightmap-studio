@@ -51,6 +51,7 @@ import {
   WorkspaceAutosaver,
   type WorkspaceStorage,
 } from '../io/persistence';
+import { onPwaInstallAvailability, triggerPwaInstall } from '../pwa/registerSW';
 import { LightingRenderer } from '../render/lightingRenderer';
 import { WindowSyncChannel } from '../sync/windowSync';
 import { ICONS } from './icons';
@@ -287,6 +288,9 @@ export class EditorApp {
               <div class="menu-sep"></div>
               <button type="button" class="menu-item" id="btn-load-demo">
                 <span class="menu-item-left">${ICONS.sparkles}<span>Load Demo GIF</span></span>
+              </button>
+              <button type="button" class="menu-item" id="btn-install-app" style="display: none;">
+                <span class="menu-item-left">${ICONS.download}<span>Install App</span></span>
               </button>
               <button type="button" class="menu-item danger" id="btn-clear-scene">
                 <span class="menu-item-left">${ICONS.trash}<span>Clear Walls & Lights</span></span>
@@ -623,6 +627,18 @@ export class EditorApp {
       this.closeAllPopovers();
       void this.loadDemoProject(true);
     });
+    const btnInstallApp = this.root.querySelector('#btn-install-app') as HTMLButtonElement | null;
+    if (btnInstallApp) {
+      onPwaInstallAvailability((available) => {
+        btnInstallApp.style.display = available ? 'flex' : 'none';
+      });
+      btnInstallApp.addEventListener('click', () => {
+        this.closeAllPopovers();
+        void triggerPwaInstall().then((outcome) => {
+          if (outcome === 'accepted') this.showToast('App installed');
+        });
+      });
+    }
     this.root.querySelector('#btn-clear-scene')?.addEventListener('click', () => {
       this.closeAllPopovers();
       const scene = this.store.getScene();

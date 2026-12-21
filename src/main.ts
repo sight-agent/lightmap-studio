@@ -1,10 +1,13 @@
 import './styles.css';
+import { initPwa } from './pwa/registerSW';
 import { DisplayApp } from './ui/displayApp';
 import { EditorApp } from './ui/editorApp';
 
+initPwa();
+
 const root = document.getElementById('app');
 if (!root) {
-  throw new Error('Elemento #app non trovato nel DOM.');
+  throw new Error('Root element #app not found in DOM.');
 }
 
 const params = new URLSearchParams(window.location.search);

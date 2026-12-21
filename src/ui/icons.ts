@@ -45,4 +45,5 @@ export const ICONS = {
   unlock: svg('<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>', 13),
   arrowUp: svg('<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>', 13),
   arrowDown: svg('<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>', 13),
+  download: svg('<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>', 14),
 };
