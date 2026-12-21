@@ -1,0 +1,19 @@
+{
+  "name": "lightmap-studio",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Applicazione a due finestre per illuminazione dinamica 2D su immagini e GIF con muri, porte interattive e luci regolabili.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vitest": "^3.0.9"
+  }
+}
