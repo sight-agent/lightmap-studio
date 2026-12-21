@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="lightGlow" cx="37.5%" cy="37.5%" r="58%">
+      <stop offset="0%" stop-color="#fffef5" stop-opacity="1" />
+      <stop offset="28%" stop-color="#fde047" stop-opacity="0.92" />
+      <stop offset="68%" stop-color="#f59e0b" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0" />
+    </radialGradient>
+    <clipPath id="roundedBg">
+      <rect x="2" y="2" width="60" height="60" rx="15" />
+    </clipPath>
+    <!-- Exact 2D raycast visibility polygon from (24,24) occluded by wall (48,20)-(34,46) -->
+    <clipPath id="litRegion">
+      <polygon points="2,2 62,2 62,17.7 48,20 34,46 41.3,62 2,62" />
+    </clipPath>
+  </defs>
+
+  <!-- Dark matte squircle base -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#101217" />
+
+  <g clip-path="url(#roundedBg)">
+    <!-- Illuminated glow clipped to exact visibility polygon -->
+    <g clip-path="url(#litRegion)">
+      <circle cx="24" cy="24" r="38" fill="url(#lightGlow)" />
+    </g>
+
+    <!-- Exact shadow wedge cast behind the wall segment -->
+    <polygon points="48,20 62,17.7 62,62 41.3,62 34,46" fill="#06070a" fill-opacity="0.9" />
+
+    <!-- Architectural wall segment blocking the light -->
+    <line x1="48" y1="20" x2="34" y2="46" stroke="#0b0c0f" stroke-width="7.5" stroke-linecap="round" />
+    <line x1="48" y1="20" x2="34" y2="46" stroke="#7dd3fc" stroke-width="3.6" stroke-linecap="round" />
+    <circle cx="48" cy="20" r="2.7" fill="#e0f2fe" />
+    <circle cx="34" cy="46" r="2.7" fill="#e0f2fe" />
+
+    <!-- Light source marker -->
+    <circle cx="24" cy="24" r="7.5" fill="#facc15" fill-opacity="0.28" />
+    <circle cx="24" cy="24" r="4.8" fill="#fde047" stroke="#101217" stroke-width="1.2" />
+    <circle cx="24" cy="24" r="2.1" fill="#ffffff" />
+  </g>
+
+  <!-- Subtle hairline border -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.14" stroke-width="1.5" />
+</svg>
